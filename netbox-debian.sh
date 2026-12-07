@@ -14,7 +14,7 @@ log() { printf '%s %s\n' "$(date -Is)" "$*"; }
 die() { log "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-sudo bash netbox-debian.sh install FQDN IP_TRAEFIK
+sudo bash netbox-debian.sh install FQDN CIDR_ADMIN [CIDR_ADMIN ...]
 sudo netbox-deploy {backup|health|maintenance|check-update|update|admin}
 sudo netbox-deploy upgrade vX.Y.Z
 HELP
@@ -119,7 +119,7 @@ prepare_host() {
     fi
     write_file "$conf/site.env" 0600 <<EOF
 FQDN=$FQDN
-PROXY_IP=$PROXY_IP
+ADMIN_CIDRS="${ADMIN_CIDRS[*]}"
 EOF
     if [[ ! -e $conf/configuration.py ]]; then
         write_file "$conf/configuration.py" 0640 netbox <<EOF
@@ -176,7 +176,7 @@ EOF
 }
 
 configure_services() {
-    local kind command
+    local kind command cidr
     for kind in web worker; do
         if [[ $kind = web ]]; then
             command="$app/current/venv/bin/gunicorn --bind 127.0.0.1:8001 --workers 3 --threads 2 --timeout 120 --max-requests 5000 --max-requests-jitter 500 netbox.wsgi"
@@ -218,10 +218,19 @@ WantedBy=multi-user.target
 EOF
     done
 
-    write_file /etc/nginx/sites-available/netbox-managed 0644 <<EOF
-log_format netbox_safe '\$remote_addr [\$time_local] "\$request_method \$uri" \$status \$body_bytes_sent';
+    {
+        cat <<'EOF'
+geo $realip_remote_addr $netbox_admin_allowed {
+    default 0;
+EOF
+        for cidr in "${ADMIN_CIDRS[@]}"; do
+            printf '    %s 1;\n' "$cidr"
+        done
+        cat <<EOF
+}
+log_format netbox_safe '\$realip_remote_addr [\$time_local] "\$request_method \$uri" \$status \$body_bytes_sent';
 server {
-    listen 8443 ssl default_server;
+    listen 443 ssl default_server;
     server_name $FQDN;
     ssl_certificate /etc/netbox-tls/fullchain.pem;
     ssl_certificate_key /etc/netbox-tls/privkey.pem;
@@ -231,9 +240,7 @@ server {
     access_log /var/log/nginx/netbox-access.log netbox_safe;
     error_log /var/log/nginx/netbox-error.log warn;
 
-    set_real_ip_from $PROXY_IP;
-    real_ip_header X-Forwarded-For;
-    if (\$realip_remote_addr != "$PROXY_IP") { return 403; }
+    if (\$netbox_admin_allowed = 0) { return 403; }
     if (\$host != "$FQDN") { return 444; }
     if (-f $data/upgrade.pending) { return 503; }
 
@@ -243,15 +250,20 @@ server {
     location / {
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Forwarded-For \$remote_addr;
-        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$realip_remote_addr;
+        proxy_set_header X-Real-IP \$realip_remote_addr;
         proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header X-Forwarded-SSL "";
+        proxy_set_header X-Forwarded-Protocol "";
+        proxy_set_header Forwarded "";
         proxy_set_header Authorization \$http_authorization;
         proxy_read_timeout 125s;
         proxy_pass http://127.0.0.1:8001;
     }
 }
 EOF
+    } | write_file /etc/nginx/sites-available/netbox-managed 0644
     if [[ -L /etc/nginx/sites-enabled/default &&
         $(readlink -f /etc/nginx/sites-enabled/default) = /etc/nginx/sites-available/default ]]; then
         rm /etc/nginx/sites-enabled/default
@@ -393,22 +405,35 @@ check_space() {
     done
 }
 
+validate_admin_cidr() {
+    local cidr=$1 octet='(0|[1-9][0-9]{0,2})' prefix value address=0
+    local -a octets
+    [[ $cidr =~ ^$octet(\.$octet){3}/([1-9]|[12][0-9]|3[012])$ ]] ||
+        die "CIDR admin IPv4 invalide : $cidr (préfixe de /1 à /32)."
+    prefix=${cidr##*/}
+    IFS=. read -r -a octets <<< "${cidr%/*}"
+    for value in "${octets[@]}"; do
+        (( 10#$value <= 255 )) || die "Octet IPv4 hors plage : $cidr."
+        address=$(( (address << 8) | 10#$value ))
+    done
+    (( (address & ((1 << (32 - prefix)) - 1)) == 0 )) ||
+        die "Indiquer l’adresse de réseau pour le CIDR admin : $cidr."
+}
+
 if [[ $task = install ]]; then
-    [[ $# = 3 ]] || die 'Usage : install FQDN IP_TRAEFIK'
+    [[ $# -ge 3 ]] || die 'Usage : install FQDN CIDR_ADMIN [CIDR_ADMIN ...]'
     FQDN=$2
-    PROXY_IP=$3
+    ADMIN_CIDRS=("${@:3}")
     label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
     [[ ${#FQDN} -le 253 && $FQDN =~ ^$label(\.$label)+$ ]] ||
         die 'FQDN DNS en minuscules requis.'
-    octet='(0|[1-9][0-9]{0,2})'
-    [[ $PROXY_IP =~ ^$octet(\.$octet){3}$ ]] || die 'Adresse IPv4 Traefik requise.'
-    IFS=. read -r -a octets <<< "$PROXY_IP"
-    for value in "${octets[@]}"; do
-        (( 10#$value <= 255 )) || die 'Adresse IPv4 Traefik hors plage.'
+    for cidr in "${ADMIN_CIDRS[@]}"; do
+        validate_admin_cidr "$cidr"
     done
     if [[ -f $conf/site.env ]]; then
-        [[ $(cat "$conf/site.env") = "$(printf 'FQDN=%s\nPROXY_IP=%s' "$FQDN" "$PROXY_IP")" ]] ||
-            die 'Les paramètres diffèrent de cette installation.'
+        IFS= read -r existing_site < "$conf/site.env"
+        [[ $existing_site = "FQDN=$FQDN" ]] ||
+            die 'Le FQDN diffère de cette installation.'
     fi
     [[ ! -e $data/upgrade.pending ]] || die "Reprise requise : $data/upgrade.pending"
     prepare_host
