@@ -1,6 +1,6 @@
 # NetBox sur Debian 13
 
-Installation native pour une VM Proxmox dédiée. PostgreSQL, Redis, Gunicorn, le worker NetBox et Nginx sont gérés par systemd. À la première installation, le script interroge GitHub pour obtenir la dernière version stable. Il l’installe si elle appartient à NetBox 4.x. Si GitHub annonce une version majeure ultérieure comme dernière stable, l’installation s’arrête.
+Installation native pour une VM dédiée. PostgreSQL, Redis, Gunicorn, le worker NetBox et Nginx sont gérés par systemd. À la première installation, le script interroge GitHub pour obtenir la dernière version stable. Il l’installe si elle appartient à NetBox 4.x. Si GitHub annonce une version majeure ultérieure comme dernière stable, l’installation s’arrête.
 
 ## Sommaire
 
@@ -28,22 +28,28 @@ Nginx termine directement le TLS sur la VM côté admin. Il sert les fichiers st
 ### Prérequis
 
 - Debian 13 minimal avec systemd, une IPv4 fixe, une résolution DNS fonctionnelle et un accès sortant aux dépôts Debian, à GitHub et à PyPI. Prévoir 2 vCPU, 4 à 8 Gio de RAM et 40 Gio de disque pour démarrer, puis ajuster selon l’inventaire et les sauvegardes.
-- Sur Stormshield, autoriser TCP 443 vers la VM depuis les réseaux admin et VPN admin concernés. Réserver SSH au réseau d’administration. Utiliser des adresses source distinctes des réseaux utilisateurs si un SNAT intervient. Le backend Web TCP 8001 reste en boucle locale. PostgreSQL utilise un socket Unix côté application et Redis reste en boucle locale avec la configuration Debian par défaut. Vérifier les écoutes avec `ss -lntp`.
-- Préparer un certificat serveur depuis votre PKI, avec la chaîne et la clé. Pour accéder à NetBox par IP, inscrire l’IPv4 de la VM dans un SAN de type IP. Si vous préférez utiliser un FQDN, créer un enregistrement DNS interne vers la VM et utiliser un SAN de type DNS. Sur la VM, placer la chaîne dans `/etc/netbox-tls/fullchain.pem` et la clé dans `/etc/netbox-tls/privkey.pem`. Réserver ce dossier à root et appliquer les droits 0600 à la clé.
+- Sur le pare-feu, autoriser TCP 443 vers la VM depuis les réseaux admin et VPN admin concernés. Réserver SSH au réseau d’administration. Utiliser des adresses source distinctes des réseaux utilisateurs si un SNAT intervient. Le backend Web TCP 8001 reste en boucle locale. PostgreSQL utilise un socket Unix côté application et Redis reste en boucle locale avec la configuration Debian par défaut. Vérifier les écoutes avec `ss -lntp`.
 - Récupérer le dépôt privé depuis un poste GitHub autorisé et transférer le script sur la VM. L’accès à ce dépôt privé est uniquement nécessaire pour récupérer le script. Les mises à jour NetBox utilisent le dépôt officiel public.
 
-### Placer le certificat HTTPS
+### Certificat HTTPS
 
-Depuis un répertoire qui contient le certificat avec la chaîne et sa clé, exécuter sur la VM.
+Le script crée `/etc/netbox-tls` et choisit le certificat selon son contenu.
+
+| État du dossier | Comportement |
+| --- | --- |
+| Absent ou vide | Génère un certificat autosigné valable 365 jours, avec un SAN IP ou DNS correspondant à `HOTE_NETBOX`. Le certificat et sa clé sont réutilisés aux relances. |
+| Certificat et clé présents | Vérifie les fichiers PEM, la correspondance de la clé, les dates de validité, l’usage serveur et le SAN. Une chaîne signée doit être validée par une autorité de confiance du système. Un certificat autosigné valide est également accepté. |
+| Dossier incomplet ou fichiers invalides | Arrête l’installation avec une erreur en conservant les fichiers. |
+
+Pour fournir votre propre certificat avant l’installation, placer le certificat serveur suivi de ses intermédiaires dans `fullchain.pem` et sa clé privée sans mot de passe dans `privkey.pem`. Pour une autorité interne, installer sa racine dans le magasin de confiance du système avant de lancer le script.
 
 ```bash
 sudo install -d -o root -g root -m 0700 /etc/netbox-tls
 sudo install -o root -g root -m 0644 ./fullchain.pem /etc/netbox-tls/fullchain.pem
 sudo install -o root -g root -m 0600 ./privkey.pem /etc/netbox-tls/privkey.pem
-sudo openssl x509 -in /etc/netbox-tls/fullchain.pem -noout -subject -issuer -dates -ext subjectAltName
 ```
 
-Le certificat présenté par Nginx doit couvrir l’adresse d’accès dans son SAN. Déployer la CA de confiance sur les postes d’administration et sur les sondes HTTPS autorisées, par exemple via une GPO pour les postes du domaine.
+Pour valider HTTPS côté client, déployer l’autorité de confiance, ou le certificat public autosigné, sur les postes et sondes autorisés. Le renouvellement est à planifier avant expiration. Après remplacement du certificat et de la clé, relancer `install` avec les paramètres en vigueur pour les faire vérifier et recharger.
 
 ## 2. Installer et vérifier
 
@@ -67,7 +73,7 @@ sudo bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]
 | --- | --- | --- |
 | `HOTE_NETBOX` | L’IPv4 fixe de la VM, par exemple `192.0.2.20`, ou un FQDN interne en minuscules. Obligatoire, une seule valeur. | Fixe l’adresse à ouvrir en HTTPS, l’hôte accepté par Nginx et NetBox, et l’origine HTTPS autorisée pour les requêtes protégées par CSRF. Le certificat doit couvrir cette valeur avec un SAN IP ou DNS selon le cas. |
 | `SOURCE_ADMIN` | Une IPv4 seule, par exemple `198.51.100.42`, ou un réseau IPv4 en notation CIDR, par exemple `192.0.2.0/28`. Au moins une source est obligatoire. | Ajoute une adresse ou un réseau à la liste des sources autorisées à accéder au Web sur TCP 443. Une IPv4 seule équivaut à un `/32`. Les préfixes vont de `/1` à `/32`. Pour un sous-réseau, indiquer son adresse réseau. |
-| `[SOURCE_ADMIN ...]` | Sources supplémentaires facultatives, séparées par des espaces. | Autorise l’accès dès que l’IP source de la connexion correspond à une entrée. Si un équipement effectue du SNAT, utiliser la source observée par Nginx. Régler les sources SSH dans Stormshield. |
+| `[SOURCE_ADMIN ...]` | Sources supplémentaires facultatives, séparées par des espaces. | Autorise l’accès dès que l’IP source de la connexion correspond à une entrée. Si un équipement effectue du SNAT, utiliser la source observée par Nginx. Régler les sources SSH sur le pare-feu. |
 
 Pour changer les accès Web, relancer `install` avec la même valeur de `HOTE_NETBOX` et la **liste complète** souhaitée. Une source omise est retirée de la liste Nginx. Dans cet exemple, seul le poste `198.51.100.42` reste admis par Nginx.
 
@@ -79,14 +85,14 @@ Sur une installation existante, la relance réapplique la configuration gérée 
 
 ### Vérifier depuis le réseau admin
 
-Ouvrir `https://192.0.2.20` depuis un poste autorisé. Vérifier la confiance dans le certificat, la connexion et le chargement des ressources statiques. Depuis un réseau non autorisé, le pare-feu doit bloquer le flux ou Nginx répondre 403 si la requête atteint la VM. Après renouvellement du certificat, exécuter `sudo nginx -t && sudo systemctl reload nginx`.
+Ouvrir `https://192.0.2.20` depuis un poste autorisé. Vérifier la confiance dans le certificat, la connexion et le chargement des ressources statiques. Depuis un réseau non autorisé, le pare-feu doit bloquer le flux ou Nginx répondre 403 si la requête atteint la VM. 
 
-### Passer d’une installation derrière Traefik à l’accès direct admin
+### Passer d’une installation derrière un proxy inverse à l’accès direct admin
 
 1. Prévoir une fenêtre de bascule et conserver une session SSH ou console sur la VM. Faire une sauvegarde applicative. Conserver le FQDN et vérifier que le certificat actuel est accepté par les postes admin.
-2. Préparer les règles Stormshield pour TCP 443 vers la VM depuis les réseaux admin. Vérifier que le port est disponible sur la VM. Le CIDR donné au script doit correspondre à la source réellement vue par Nginx.
+2. Préparer les règles du pare-feu pour TCP 443 vers la VM depuis les réseaux admin. Vérifier que le port est disponible sur la VM. Le CIDR donné au script doit correspondre à la source réellement vue par Nginx.
 3. Copier la nouvelle version du script sur la VM, puis relancer `install` avec **le même FQDN** et les CIDR admin. Le script remplace l’ancienne configuration Nginx sur TCP 8443, ainsi que l’ancien paramètre d’IP de proxy dans `site.env`. Cette relance utilise la version de NetBox déjà installée, avec ses données et ses secrets. Prévoir une interruption du chemin historique.
-4. Pointer le DNS admin vers la VM. Tester le nouveau chemin avant de retirer l’ancienne route Traefik, l’éventuel enregistrement DNS côté utilisateurs et la règle Stormshield vers TCP 8443.
+4. Pointer le DNS admin vers la VM. Tester le nouveau chemin avant de retirer l’ancienne route du proxy inverse, l’éventuel enregistrement DNS côté utilisateurs et la règle du pare-feu vers TCP 8443.
 
 Pour dissocier le test du changement DNS, exécuter depuis un poste admin avec la CA de confiance installée.
 
@@ -135,11 +141,11 @@ La maintenance quotidienne manquée peut s’exécuter au redémarrage grâce à
 
 ### Sauvegardes et rétention
 
-Les sauvegardes sont stockées dans `/var/backups/netbox-managed`. Chaque jeu contient un export PostgreSQL, l’archive des fichiers et secrets NetBox, la version et les empreintes SHA-256. La sauvegarde quotidienne est à chaud. En cas d’écriture simultanée d’une pièce jointe, prendre la sauvegarde à froid de la mise à jour comme référence de cohérence. Redis contient les caches et files de tâches. Ces files ne sont pas incluses dans le dump logique. Le certificat HTTPS et sa clé sont gérés à part. Restreindre l’accès aux archives, les répliquer hors VM et tester périodiquement une restauration. Sur Proxmox, programmer aussi le backup PBS de la VM et vérifier qu’il englobe les disques applicatifs.
+Les sauvegardes sont stockées dans `/var/backups/netbox-managed`. Chaque jeu contient un export PostgreSQL, l’archive des fichiers et secrets NetBox, la version et les empreintes SHA-256. La sauvegarde quotidienne est à chaud. En cas d’écriture simultanée d’une pièce jointe, prendre la sauvegarde à froid de la mise à jour comme référence de cohérence. Redis contient les caches et files de tâches. Ces files ne sont pas incluses dans le dump logique. Le certificat HTTPS et sa clé sont gérés à part. Restreindre l’accès aux archives, les répliquer hors VM et tester périodiquement une restauration. Programmer aussi une sauvegarde de la VM et vérifier qu’il englobe les disques applicatifs.
 
 ## 4. Restaurer après un incident
 
-Faire un exercice sur une VM de recette isolée. La procédure ci-dessous concerne une mise à jour interrompue avec un jeu pré-migration disponible sur la VM d’origine. Pour une perte complète de la VM, repartir d’une restauration PBS isolée et vérifier la cohérence du code, de la base, des fichiers NetBox et du TLS avant remise en réseau.
+Faire un exercice sur une VM de recette isolée. La procédure ci-dessous concerne une mise à jour interrompue avec un jeu pré-migration disponible sur la VM d’origine. Pour une perte complète de la VM, repartir d’une restauration isolée de la VM et vérifier la cohérence du code, de la base, des fichiers NetBox et du TLS avant remise en réseau.
 
 ### Identifier le jeu et restaurer dans une base de reprise
 
@@ -226,7 +232,7 @@ systemctl start netbox-managed-maintenance.timer
 # systemctl start netbox-managed-update.timer
 ```
 
-Le script conserve les versions déployées sous `releases`. Avant de retenter le même tag, déplacer son répertoire en échec hors de `releases`, après avoir vérifié que `current` pointe vers la version restaurée. En cas d’échec de la première installation, le marqueur peut indiquer qu’aucune sauvegarde n’existe. Sur une VM neuve sans données à conserver, corriger la cause et repartir d’un état initial connu, par exemple depuis le modèle Proxmox.
+Le script conserve les versions déployées sous `releases`. Avant de retenter le même tag, déplacer son répertoire en échec hors de `releases`, après avoir vérifié que `current` pointe vers la version restaurée. En cas d’échec de la première installation, le marqueur peut indiquer qu’aucune sauvegarde n’existe. Sur une VM neuve sans données à conserver, corriger la cause et repartir d’un état initial connu, par exemple depuis un modèle de VM.
 
 ## 5. Comprendre le script
 
@@ -237,7 +243,7 @@ Le script conserve les versions déployées sous `releases`. Avant de retenter l
 | Démarrage | Bash arrête l’exécution sur une erreur non traitée, une variable absente ou un échec dans un pipeline. Le verrou `flock` sérialise les appels du script, avec une attente maximale de 120 secondes. Les exécutions manuelles écrivent aussi dans le journal sous le tag `netbox-deploy`. |
 | Fonctions utilitaires | `usage` affiche l’aide, `log` horodate les messages et `die` termine en erreur. `as_user` et `as_pg` exécutent sous les comptes Linux `netbox` et `postgres`. `manage` utilise le Python du venv de la version visée pour lancer `manage.py`. `installed_release` lit le tag dans le marqueur de la version active. |
 | `write_file` | Écrit dans un fichier temporaire au même emplacement, fixe groupe et permissions puis remplace le fichier si son contenu ou ses droits diffèrent. |
-| `prepare_host` | Vérifie Debian 13, systemd et les fichiers TLS. Installe via APT Nginx, PostgreSQL, Redis, Python avec venv et dépendances de compilation, Git, curl, jq, OpenSSL, les mises à jour de sécurité et la synchronisation horaire. |
+| `prepare_host` | Vérifie Debian 13 et systemd, puis prépare et vérifie le certificat HTTPS. Installe via APT Nginx, PostgreSQL, Redis, Python avec venv et dépendances de compilation, Git, curl, jq, OpenSSL, les mises à jour de sécurité et la synchronisation horaire. |
 | Comptes et base | Crée si nécessaire le compte Linux `netbox` sans shell, le rôle PostgreSQL `netbox` sans droits d’administration et une base dont il est propriétaire. Retire le droit `CONNECT` à `PUBLIC` pour cette base et teste l’authentification locale depuis le compte de service. |
 | `configure_services` | Génère les unités Web, worker, maintenance et mise à jour. Configure Nginx, désactive le site Nginx Debian par défaut s’il s’agit du lien standard, valide la syntaxe Nginx, recharge les services concernés et active les minuteurs. |
 | `cleanup` | Nettoie les fichiers temporaires. En cas d’échec avant le marqueur, tente un redémarrage de l’ancienne version si elle avait été arrêtée. Après création du marqueur, arrête les services et maintient l’instance fermée pour reprise. |
@@ -282,7 +288,7 @@ Le script conserve les versions déployées sous `releases`. Avant de retenter l
 
 | Symptôme | Vérification |
 | --- | --- |
-| Installation refusée avant APT | Contrôler Debian 13, systemd, l’adresse d’accès, les sources admin, le SAN du certificat et la clé TLS root:0600. |
+| Installation refusée avant APT | Contrôler Debian 13, systemd, l’adresse d’accès et les sources admin. |
 | Erreur GitHub ou pip | Vérifier le DNS, le filtrage sortant et les accès à GitHub, à son API et à PyPI depuis la VM. |
 | Réponse HTTPS 403 | Vérifier l’adresse TCP source réellement vue par Nginx et la comparer aux CIDR admin configurés. |
 | HTTPS inaccessible ou erreur de certificat | Vérifier le DNS interne, l’accès au port 443, l’écoute Nginx, le SAN et la confiance dans la CA depuis le poste admin. |
@@ -305,7 +311,7 @@ sudo readlink -f /opt/netbox-managed/current
 
 Le script applique des mesures inspirées des recommandations ANSSI pour GNU/Linux. Il utilise un compte de service sans shell, des unités systemd confinées, des secrets générés localement, un filtrage HTTPS par réseau IPv4 source, un certificat validé par les postes admin, des journaux persistants et des mises à jour de sécurité. Les journaux d’accès Nginx omettent les paramètres de requête et les en-têtes. Ils restent soumis à la rotation Debian. La durée d’historique des journaux système dépend du volume, avec un plafond de 1 Gio. Une conformité à un référentiel ANSSI se démontre sur le SI déployé.
 
-Pour l’exploitation, configurer dans Zabbix la disponibilité HTTPS depuis une sonde admin autorisée, l’échec des unités de maintenance, l’âge de la dernière archive correcte, l’espace libre et l’expiration du certificat HTTPS. Centraliser les journaux d’administration selon la politique SSI. Avec Keycloak, privilégier les comptes nominatifs, le MFA et des rôles NetBox limités. Conserver un compte d’administration de secours sous procédure.
+Pour l’exploitation, superviser la disponibilité HTTPS depuis une sonde admin autorisée, l’échec des unités de maintenance, l’âge de la dernière archive correcte, l’espace libre et l’expiration du certificat HTTPS. Centraliser les journaux d’administration selon la politique SSI. Pour l’authentification, privilégier les comptes nominatifs, le MFA et des rôles NetBox limités. Conserver un compte d’administration de secours sous procédure.
 
 ## Références
 

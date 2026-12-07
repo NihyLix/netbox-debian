@@ -4,6 +4,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 027
 
 conf=/etc/netbox-deploy
+tls_dir=/etc/netbox-tls
 app=/opt/netbox-managed
 data=/var/lib/netbox-managed
 backups=/var/backups/netbox-managed
@@ -80,25 +81,69 @@ manage() {
 }
 installed_release() { cat "$app/current/.deployed-version"; }
 
+prepare_tls() {
+    local cert="$tls_dir/fullchain.pem" key="$tls_dir/privkey.pem"
+    local san="DNS:$NETBOX_HOST" identity_check=-verify_hostname
+    local entry cert_public key_public
+    if (( host_is_ip )); then
+        san="IP:$NETBOX_HOST"
+        identity_check=-verify_ip
+    fi
+
+    [[ ! -L $tls_dir ]] || die 'Le dossier TLS doit être un répertoire local.'
+    install -d -o root -g root -m 0700 "$tls_dir"
+    entry=$(find "$tls_dir" -mindepth 1 -maxdepth 1 -print -quit)
+    if [[ -z $entry ]]; then
+        work=$(mktemp -d "${tls_dir}.XXXXXX")
+        openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 365 \
+            -subj '/CN=NetBox' -addext "subjectAltName=$san" \
+            -addext 'basicConstraints=critical,CA:FALSE' \
+            -addext 'keyUsage=critical,digitalSignature,keyEncipherment' \
+            -addext 'extendedKeyUsage=serverAuth' \
+            -keyout "$work/privkey.pem" -out "$work/fullchain.pem"
+        chmod 0600 "$work/privkey.pem"
+        chmod 0644 "$work/fullchain.pem"
+        mv -T -- "$work" "$tls_dir"
+        work=
+        log "Certificat autosigné créé pour $NETBOX_HOST."
+    fi
+
+    [[ -f $cert && ! -L $cert && -s $cert && -f $key && ! -L $key && -s $key ]] ||
+        die "Le dossier TLS doit contenir fullchain.pem et privkey.pem."
+    [[ $(stat -c '%u:%a' "$key") = 0:600 ]] ||
+        die 'La clé TLS doit appartenir à root avec les droits 0600.'
+    cert_public=$(openssl x509 -in "$cert" -noout -pubkey) ||
+        die 'Certificat PEM illisible.'
+    key_public=$(openssl pkey -in "$key" -passin pass: -check -noout >/dev/null &&
+        openssl pkey -in "$key" -passin pass: -pubout) ||
+        die 'Clé privée PEM invalide ou protégée par un mot de passe.'
+    [[ $cert_public = "$key_public" ]] || die 'La clé privée ne correspond pas au certificat.'
+
+    if (( ! host_is_ip )); then
+        openssl x509 -in "$cert" -noout -ext subjectAltName | grep -F 'DNS:' >/dev/null ||
+            die 'Le certificat doit contenir un SAN DNS.'
+    fi
+    if ! openssl verify -auth_level 2 -purpose sslserver "$identity_check" "$NETBOX_HOST" \
+        -untrusted "$cert" "$cert" >/dev/null 2>&1; then
+        openssl verify -auth_level 2 -check_ss_sig -purpose sslserver "$identity_check" "$NETBOX_HOST" \
+            -trusted "$cert" "$cert" >/dev/null 2>&1 &&
+            [[ $(grep -c '^-----BEGIN CERTIFICATE-----$' "$cert") = 1 ]] ||
+            die "Certificat invalide pour $NETBOX_HOST. Vérifier le SAN, les dates et la chaîne de confiance."
+    fi
+    log "Certificat HTTPS validé pour $NETBOX_HOST."
+}
+
 prepare_host() {
     . /etc/os-release
     [[ $ID = debian && $VERSION_ID = 13 ]] || die 'Debian 13 requis.'
     command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die 'systemd requis.'
-    [[ -s /etc/netbox-tls/fullchain.pem && -s /etc/netbox-tls/privkey.pem ]] ||
-        die 'Placer le certificat et la clé dans /etc/netbox-tls avant installation.'
-    [[ $(stat -c '%u:%a' /etc/netbox-tls/privkey.pem) = 0:600 ]] ||
-        die 'La clé TLS doit appartenir à root avec les droits 0600.'
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends ca-certificates curl jq git openssl \
         nginx postgresql redis-server python3-venv python3-dev build-essential \
         libpq-dev libxml2-dev libxslt1-dev libffi-dev libssl-dev zlib1g-dev \
         unattended-upgrades systemd-timesyncd
-    if (( host_is_ip )); then
-        openssl verify -partial_chain -trusted /etc/netbox-tls/fullchain.pem \
-            -purpose sslserver -verify_ip "$NETBOX_HOST" /etc/netbox-tls/fullchain.pem >/dev/null ||
-            die "Le certificat serveur doit être valide et contenir le SAN IP $NETBOX_HOST."
-    fi
+    prepare_tls
     getent passwd netbox >/dev/null || useradd --system --user-group --home-dir "$data" \
         --shell /usr/sbin/nologin netbox
     install -d -m 0755 "$app" "$app/releases" "$data"
@@ -237,8 +282,8 @@ log_format netbox_safe '\$realip_remote_addr [\$time_local] "\$request_method \$
 server {
     listen 443 ssl default_server;
     server_name $NETBOX_HOST;
-    ssl_certificate /etc/netbox-tls/fullchain.pem;
-    ssl_certificate_key /etc/netbox-tls/privkey.pem;
+    ssl_certificate $tls_dir/fullchain.pem;
+    ssl_certificate_key $tls_dir/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     server_tokens off;
     client_max_body_size 25m;
@@ -488,7 +533,7 @@ case "$task" in
     maintenance)
         check_space
         backup
-        openssl x509 -in /etc/netbox-tls/fullchain.pem -checkend 1209600 -noout ||
+        openssl x509 -in "$tls_dir/fullchain.pem" -checkend 1209600 -noout ||
             die 'Le certificat du serveur NetBox expire dans moins de 14 jours.'
         check_health || die 'Contrôle de santé en échec.'
         manage "$app/current" clearsessions
