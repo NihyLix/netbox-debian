@@ -57,7 +57,25 @@ sudo netbox-deploy backup
 systemctl list-timers 'netbox-managed-*' 'apt-daily-upgrade.timer'
 ```
 
-La commande `admin` demande les informations du premier compte de façon interactive. Une nouvelle exécution de `install` avec les mêmes paramètres réapplique les unités et vérifie l’instance, en conservant la base, la version, les secrets et la configuration Python. Le premier argument fixe l’adresse d’accès à NetBox, sous forme d’IPv4 ou de FQDN. Pour modifier les sources autorisées, relancer `install` avec la même adresse d’accès et la **liste complète** des sources admin, séparées par des espaces. Chaque source peut être une IPv4 seule, un `/32` ou un sous-réseau IPv4 en notation CIDR. Cette liste filtre le Web dans Nginx. Régler les sources SSH dans Stormshield.
+### Paramètres de `install`
+
+```bash
+sudo bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]
+```
+
+| Paramètre | Valeur attendue | Effet |
+| --- | --- | --- |
+| `HOTE_NETBOX` | L’IPv4 fixe de la VM, par exemple `192.0.2.20`, ou un FQDN interne en minuscules. Obligatoire, une seule valeur. | Fixe l’adresse à ouvrir en HTTPS, l’hôte accepté par Nginx et NetBox, et l’origine HTTPS autorisée pour les requêtes protégées par CSRF. Le certificat doit couvrir cette valeur avec un SAN IP ou DNS selon le cas. |
+| `SOURCE_ADMIN` | Une IPv4 seule, par exemple `198.51.100.42`, ou un réseau IPv4 en notation CIDR, par exemple `192.0.2.0/28`. Au moins une source est obligatoire. | Ajoute une adresse ou un réseau à la liste des sources autorisées à accéder au Web sur TCP 443. Une IPv4 seule équivaut à un `/32`. Les préfixes vont de `/1` à `/32`. Pour un sous-réseau, indiquer son adresse réseau. |
+| `[SOURCE_ADMIN ...]` | Sources supplémentaires facultatives, séparées par des espaces. | Autorise l’accès dès que l’IP source de la connexion correspond à une entrée. Si un équipement effectue du SNAT, utiliser la source observée par Nginx. Régler les sources SSH dans Stormshield. |
+
+Pour changer les accès Web, relancer `install` avec la même valeur de `HOTE_NETBOX` et la **liste complète** souhaitée. Une source omise est retirée de la liste Nginx. Dans cet exemple, seul le poste `198.51.100.42` reste admis par Nginx.
+
+```bash
+sudo bash netbox-debian.sh install 192.0.2.20 198.51.100.42
+```
+
+Sur une installation existante, la relance réapplique la configuration gérée et vérifie l’instance. Elle conserve la version de NetBox, la base, les secrets et la configuration Python. L’adresse d’accès est fixée au premier déploiement. La commande `admin` de la procédure initiale sert à créer le premier compte, une fois NetBox en service.
 
 ### Vérifier depuis le réseau admin
 
@@ -81,19 +99,18 @@ curl -fsS --resolve netbox.example.internal:443:192.0.2.20 \
 
 ### Commandes disponibles
 
-Exécuter les commandes ci-dessous avec `sudo`. `help` est disponible sans privilèges.
+Sur la VM, utiliser `sudo netbox-deploy` après installation. L’aide s’affiche aussi depuis le fichier téléchargé, avec `bash netbox-debian.sh --help`. Les formes `help`, `-h` et `--help` sont équivalentes et accessibles sans privilèges. Sans argument, le script affiche également l’aide.
 
-| Commande | Effet |
-| --- | --- |
-| `bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]` | Prépare la VM, applique les configurations gérées et installe ou vérifie NetBox. Copie le script sous `/usr/local/sbin/netbox-deploy`. |
-| `netbox-deploy help` | Affiche la syntaxe. |
-| `netbox-deploy admin` | Lance la création interactive d’un superutilisateur Django. À réserver à l’initialisation ou à un besoin d’administration identifié. |
-| `netbox-deploy health` | Vérifie les services Web et worker, PostgreSQL, Redis, le HTTP local et l’espace disque. |
-| `netbox-deploy backup` | Contrôle l’espace puis crée une sauvegarde à chaud. La rotation dépend de `maintenance`. |
-| `netbox-deploy maintenance` | Exécute la sauvegarde, les contrôles d’exploitation et le nettoyage planifié. |
-| `netbox-deploy check-update` | Affiche la situation par rapport à la dernière version stable publiée sur GitHub. Aucun déploiement. |
-| `netbox-deploy update` | Applique un correctif plus récent de la branche mineure installée. Une exécution manuelle peut déclencher une interruption immédiate. |
-| `netbox-deploy upgrade vX.Y.Z` | Installe le tag stable précisé, plus récent et de la même majeure. Une exécution manuelle peut déclencher une interruption immédiate. |
+| Commande | Utilisation | Détail |
+| --- | --- | --- |
+| `sudo bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]` | Première installation ou réapplication de la configuration. | Prépare Debian, installe NetBox et les services locaux, configure HTTPS et copie la commande dans `/usr/local/sbin/netbox-deploy`. Voir les [paramètres d’installation](#paramètres-de-install). |
+| `sudo netbox-deploy admin` | Créer un compte d’administration local ou un compte de secours. | Lance la création interactive d’un superutilisateur Django. Saisir le mot de passe à l’invite. Le compte dispose des privilèges complets dans NetBox. |
+| `sudo netbox-deploy health` | Vérifier l’instance après un changement ou pendant un diagnostic. | Vérifie les services Web et worker, PostgreSQL, Redis, la réponse HTTP 200 de la page de connexion sur Gunicorn et l’espace disque. Pour vérifier aussi le chemin Nginx, le certificat et le filtrage, tester l’URL HTTPS depuis un poste admis. |
+| `sudo netbox-deploy backup` | Créer une sauvegarde à la demande avant une intervention. | Contrôle l’espace disque puis crée une sauvegarde à chaud dans `/var/backups/netbox-managed`. Le journal indique le chemin du jeu vérifié. Voir [sauvegardes et rétention](#sauvegardes-et-rétention). |
+| `sudo netbox-deploy maintenance` | Lancer immédiatement les tâches quotidiennes. | Crée une sauvegarde, contrôle le certificat à 14 jours et l’état des services, efface les sessions expirées et purge les jeux arrivés à échéance selon la rétention de 30 jours. |
+| `sudo netbox-deploy check-update` | Consulter la dernière version stable publiée. | Compare la version installée à la dernière version stable officielle sur GitHub, toutes branches confondues. Cette consultation laisse l’instance en service. |
+| `sudo netbox-deploy update` | Appliquer le dernier correctif stable de la branche mineure installée. | Par exemple, depuis `v4.7.2`, recherche un correctif `v4.7.x` plus récent. Si une cible est retenue, effectue les contrôles préalables, arrête les services, crée une sauvegarde à froid, applique la migration et vérifie la reprise. Prévoir une interruption. |
+| `sudo netbox-deploy upgrade vX.Y.Z` | Choisir le tag d’une version cible dans la majeure installée. | Remplacer `vX.Y.Z` par un tag stable réel, avec le préfixe `v`. Permet de changer de branche mineure, par exemple de `v4.7.x` vers un tag publié de la branche `v4.8.x`. La procédure effectue les mêmes opérations que `update`. Une version identique termine sans déploiement. Un retour arrière ou un changement de majeure est refusé. |
 
 ### Horaires et mises à jour
 
