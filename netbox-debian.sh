@@ -1,0 +1,501 @@
+#!/bin/bash
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 027
+
+conf=/etc/netbox-deploy
+app=/opt/netbox-managed
+data=/var/lib/netbox-managed
+backups=/var/backups/netbox-managed
+upstream=https://github.com/netbox-community/netbox.git
+version_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+log() { printf '%s %s\n' "$(date -Is)" "$*"; }
+die() { log "$*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+sudo bash netbox-debian.sh install FQDN IP_TRAEFIK
+sudo netbox-deploy {backup|health|maintenance|check-update|update|admin}
+sudo netbox-deploy upgrade vX.Y.Z
+HELP
+}
+task=${1:-help}
+case "$task" in help|-h|--help) usage; exit 0;; esac
+[[ $EUID = 0 ]] || die 'Exécuter en root.'
+exec 9>/run/lock/netbox-deploy.lock
+flock -w 120 9 || die 'Une opération NetBox est déjà en cours.'
+if [[ -z ${INVOCATION_ID:-} ]]; then
+    exec > >(tee >(logger -t netbox-deploy)) 2>&1
+fi
+
+work=
+gate=
+restart_old=0
+new_release=
+permit=/run/netbox-deploy-allow-start
+cleanup() {
+    local rc=$?
+    if (( rc != 0 )); then
+        log "Échec de $task (code $rc)."
+        if [[ -n $gate ]]; then
+            rm -f -- "$permit"
+            systemctl stop netbox-managed-worker netbox-managed-web || true
+            log "Accès fermé. Consulter $gate et la procédure de reprise."
+        elif (( restart_old )); then
+            systemctl start netbox-managed-web netbox-managed-worker || true
+        fi
+        if [[ -z $gate && -n $new_release ]]; then rm -rf -- "$new_release"; fi
+    fi
+    if [[ -n $work && -d $work ]]; then rm -rf -- "$work"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+write_file() {
+    local path=$1 mode=$2 group=${3:-root} temporary
+    temporary=$(mktemp "${path}.XXXXXX")
+    cat > "$temporary"
+    chown "root:$group" "$temporary"
+    chmod "$mode" "$temporary"
+    if cmp -s "$temporary" "$path" && [[ $(stat -c '%a:%G' "$path") = "${mode#0}:$group" ]]; then
+        rm -- "$temporary"
+    else
+        mv -Tf -- "$temporary" "$path"
+    fi
+}
+
+latest_release() {
+    curl -fsS --retry 3 --connect-timeout 10 --max-time 40 \
+        https://api.github.com/repos/netbox-community/netbox/releases/latest |
+        jq -er 'select(.draft == false and .prerelease == false) | .tag_name'
+}
+
+as_user() { runuser -u netbox -- "$@"; }
+as_pg() { runuser -u postgres -- "$@"; }
+manage() {
+    local release=$1
+    shift
+    as_user "$release/venv/bin/python" "$release/netbox/manage.py" "$@"
+}
+installed_release() { cat "$app/current/.deployed-version"; }
+
+prepare_host() {
+    . /etc/os-release
+    [[ $ID = debian && $VERSION_ID = 13 ]] || die 'Debian 13 requis.'
+    command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die 'systemd requis.'
+    [[ -s /etc/netbox-tls/fullchain.pem && -s /etc/netbox-tls/privkey.pem ]] ||
+        die 'Placer le certificat et la clé dans /etc/netbox-tls avant installation.'
+    [[ $(stat -c '%u:%a' /etc/netbox-tls/privkey.pem) = 0:600 ]] ||
+        die 'La clé TLS doit appartenir à root avec les droits 0600.'
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends ca-certificates curl jq git openssl \
+        nginx postgresql redis-server python3-venv python3-dev build-essential \
+        libpq-dev libxml2-dev libxslt1-dev libffi-dev libssl-dev zlib1g-dev \
+        unattended-upgrades systemd-timesyncd
+    getent passwd netbox >/dev/null || useradd --system --user-group --home-dir "$data" \
+        --shell /usr/sbin/nologin netbox
+    install -d -m 0755 "$app" "$app/releases" "$data"
+    install -d -o netbox -g netbox -m 0750 "$data/media" "$data/scripts" "$data/reports"
+    install -d -m 0750 -o root -g netbox "$conf"
+    install -d -m 0700 "$backups"
+    systemctl enable --now postgresql redis-server systemd-timesyncd
+    if [[ $(as_pg psql -XAt -d postgres -c "SELECT 1 FROM pg_roles WHERE rolname='netbox'") != 1 ]]; then
+        as_pg createuser --no-superuser --no-createdb --no-createrole netbox
+    fi
+    if [[ $(as_pg psql -XAt -d postgres -c "SELECT 1 FROM pg_database WHERE datname='netbox'") != 1 ]]; then
+        as_pg createdb -O netbox netbox
+    fi
+    as_pg psql -X -v ON_ERROR_STOP=1 -d netbox -c 'REVOKE CONNECT ON DATABASE netbox FROM PUBLIC;'
+    as_user psql -XAt -v ON_ERROR_STOP=1 -d netbox -c 'SELECT 1' >/dev/null
+    [[ $(redis-cli -h 127.0.0.1 ping) = PONG ]] || die 'Redis local indisponible.'
+
+    if [[ ! -s $conf/secrets.py ]]; then
+        {
+            printf "SECRET_KEY = '%s'\n" "$(openssl rand -hex 48)"
+            printf "API_TOKEN_PEPPERS = {1: '%s'}\n" "$(openssl rand -hex 48)"
+        } | write_file "$conf/secrets.py" 0640 netbox
+    fi
+    write_file "$conf/site.env" 0600 <<EOF
+FQDN=$FQDN
+PROXY_IP=$PROXY_IP
+EOF
+    if [[ ! -e $conf/configuration.py ]]; then
+        write_file "$conf/configuration.py" 0640 netbox <<EOF
+from pathlib import Path
+
+exec(Path('$conf/secrets.py').read_text())
+ALLOWED_HOSTS = ['$FQDN']
+CSRF_TRUSTED_ORIGINS = ['https://$FQDN']
+DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql',
+                         'NAME': 'netbox', 'USER': 'netbox',
+                         'HOST': '/var/run/postgresql'}}
+REDIS = {
+    'tasks': {'HOST': '127.0.0.1', 'PORT': 6379, 'DATABASE': 0, 'SSL': False},
+    'caching': {'HOST': '127.0.0.1', 'PORT': 6379, 'DATABASE': 1, 'SSL': False},
+}
+DEBUG = False
+LOGIN_REQUIRED = True
+LOGIN_TIMEOUT = 28800
+CSRF_COOKIE_SECURE = True
+SESSION_COOKIE_SECURE = True
+MEDIA_ROOT = '$data/media'
+SCRIPTS_ROOT = '$data/scripts'
+REPORTS_ROOT = '$data/reports'
+TIME_ZONE = 'Europe/Paris'
+EOF
+    fi
+
+    install -m 0755 "$(readlink -f "${BASH_SOURCE[0]}")" /usr/local/sbin/netbox-deploy.new
+    mv -Tf /usr/local/sbin/netbox-deploy.new /usr/local/sbin/netbox-deploy
+    install -d -m 0755 /etc/systemd/journald.conf.d /etc/systemd/system/apt-daily-upgrade.timer.d
+    write_file /etc/systemd/journald.conf.d/60-netbox-deploy.conf 0644 <<'EOF'
+[Journal]
+Storage=persistent
+SystemMaxUse=1G
+EOF
+    install -d -m 2755 -o root -g systemd-journal /var/log/journal
+    systemctl restart systemd-journald
+    journalctl --flush
+    write_file /etc/apt/apt.conf.d/52netbox-deploy 0644 <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+    write_file /etc/systemd/system/apt-daily-upgrade.timer.d/60-netbox-deploy.conf 0644 <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 05:30:00 Europe/Paris
+RandomizedDelaySec=15min
+EOF
+}
+
+configure_services() {
+    local kind command
+    for kind in web worker; do
+        if [[ $kind = web ]]; then
+            command="$app/current/venv/bin/gunicorn --bind 127.0.0.1:8001 --workers 3 --threads 2 --timeout 120 --max-requests 5000 --max-requests-jitter 500 netbox.wsgi"
+        else
+            command="$app/current/venv/bin/python manage.py rqworker"
+        fi
+        write_file "/etc/systemd/system/netbox-managed-$kind.service" 0644 <<EOF
+[Unit]
+Description=NetBox ($kind)
+After=postgresql.service redis-server.service
+Requires=postgresql.service redis-server.service
+ConditionPathExists=$app/current/.deployed-version
+
+
+[Service]
+User=netbox
+Group=netbox
+WorkingDirectory=$app/current/netbox
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecCondition=/bin/sh -c 'test ! -e $data/upgrade.pending || test -e $permit'
+ExecStart=$command
+Restart=on-failure
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+ReadWritePaths=$data
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    done
+
+    write_file /etc/nginx/sites-available/netbox-managed 0644 <<EOF
+log_format netbox_safe '\$remote_addr [\$time_local] "\$request_method \$uri" \$status \$body_bytes_sent';
+server {
+    listen 8443 ssl default_server;
+    server_name $FQDN;
+    ssl_certificate /etc/netbox-tls/fullchain.pem;
+    ssl_certificate_key /etc/netbox-tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    client_max_body_size 25m;
+    access_log /var/log/nginx/netbox-access.log netbox_safe;
+    error_log /var/log/nginx/netbox-error.log warn;
+
+    set_real_ip_from $PROXY_IP;
+    real_ip_header X-Forwarded-For;
+    if (\$realip_remote_addr != "$PROXY_IP") { return 403; }
+    if (\$host != "$FQDN") { return 444; }
+    if (-f $data/upgrade.pending) { return 503; }
+
+    location /static/ {
+        alias $app/current/netbox/static/;
+    }
+    location / {
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Authorization \$http_authorization;
+        proxy_read_timeout 125s;
+        proxy_pass http://127.0.0.1:8001;
+    }
+}
+EOF
+    if [[ -L /etc/nginx/sites-enabled/default &&
+        $(readlink -f /etc/nginx/sites-enabled/default) = /etc/nginx/sites-available/default ]]; then
+        rm /etc/nginx/sites-enabled/default
+    fi
+    ln -sfn /etc/nginx/sites-available/netbox-managed /etc/nginx/sites-enabled/netbox-managed
+    nginx -t
+    systemctl enable --now nginx
+    systemctl reload nginx
+
+    local job schedule
+    for job in maintenance update; do
+        schedule='*-*-* 01:45:00 Europe/Paris'
+        [[ $job != update ]] || schedule='Sun *-*-* 03:15:00 Europe/Paris'
+        write_file "/etc/systemd/system/netbox-managed-$job.service" 0644 <<EOF
+[Unit]
+Description=NetBox ($job)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/netbox-deploy $job
+TimeoutStartSec=90min
+EOF
+        write_file "/etc/systemd/system/netbox-managed-$job.timer" 0644 <<EOF
+[Unit]
+Description=Planification NetBox ($job)
+
+[Timer]
+OnCalendar=$schedule
+Persistent=$([[ $job = maintenance ]] && echo true || echo false)
+
+[Install]
+WantedBy=timers.target
+EOF
+    done
+    systemctl daemon-reload
+    systemctl enable netbox-managed-web netbox-managed-worker
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer netbox-managed-maintenance.timer netbox-managed-update.timer
+    systemctl restart apt-daily-upgrade.timer netbox-managed-maintenance.timer netbox-managed-update.timer
+}
+
+check_health() {
+    local endpoint status
+    systemctl is-active --quiet netbox-managed-web || return 1
+    systemctl is-active --quiet netbox-managed-worker || return 1
+    [[ $(as_user psql -XAt -d netbox -c 'SELECT 1') = 1 ]] || return 1
+    [[ $(redis-cli -h 127.0.0.1 ping) = PONG ]] || return 1
+    endpoint=http://127.0.0.1:8001/login/
+    status=$(curl -fsS --max-time 8 -o /dev/null -w '%{http_code}' \
+        -H "Host: $FQDN" -H 'X-Forwarded-Proto: https' "$endpoint") || return 1
+    [[ $status = 200 ]]
+}
+
+backup() {
+    local stamp destination
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    work=$(mktemp -d "$backups/.pending.XXXXXX")
+    destination="$backups/$stamp-${work##*.}"
+    as_pg pg_dump --format=custom --lock-wait-timeout=30s netbox > "$work/netbox.dump"
+    pg_restore --list "$work/netbox.dump" >/dev/null
+    tar -C / -czf "$work/files.tar.gz" "${conf#/}" "${data#/}/media" \
+        "${data#/}/scripts" "${data#/}/reports"
+    tar -tzf "$work/files.tar.gz" >/dev/null
+    installed_release > "$work/version"
+    (cd "$work" && sha256sum netbox.dump files.tar.gz version > SHA256SUMS)
+    mv -T -- "$work" "$destination"
+    work=
+    LAST_BACKUP=$destination
+    log "Sauvegarde vérifiée : $destination"
+}
+
+deploy() {
+    local target=$1 old=${2:-} candidate="$app/releases/$1"
+    local tree old_umask
+    [[ $target =~ $version_re ]] || die 'Version stable invalide.'
+    [[ ! -e $candidate ]] || die "Répertoire existant : $candidate. Consulter le README."
+    work=$(mktemp -d)
+    tree=$work/upstream
+    git init -q "$tree"
+    git -C "$tree" fetch --no-tags --depth=1 "$upstream" "refs/tags/$target"
+    git -C "$tree" rev-parse 'FETCH_HEAD^{commit}' > "$work/commit"
+    log "NetBox $target, commit $(cat "$work/commit")."
+    install -d -m 0755 "$candidate"
+    new_release=$candidate
+    old_umask=$(umask)
+    umask 022
+    git -C "$tree" archive 'FETCH_HEAD^{commit}' | tar -xf - -C "$candidate"
+    umask "$old_umask"
+    rm -rf -- "$work"
+    work=
+    ln -s "$conf/configuration.py" "$candidate/netbox/netbox/configuration.py"
+
+    if [[ -n $old ]]; then
+        restart_old=1
+        systemctl stop netbox-managed-web netbox-managed-worker
+        backup
+    fi
+    gate="$data/upgrade.pending"
+    printf 'Ancienne version : %s\nCible : %s\nSauvegarde : %s\n' \
+        "${old:-aucune}" "$target" "${LAST_BACKUP:-aucune}" > "$gate"
+    chmod 0644 "$gate"
+    restart_old=0
+
+    printf '%s\n' "$target" > "$candidate/.deployed-version"
+    chown -hR netbox:netbox "$candidate"
+    # Gunicorn est installé par le script upstream des versions prises en charge.
+    (
+        umask 022
+        runuser -u netbox -- env HOME="$data" PIP_NO_CACHE_DIR=1 \
+            PYTHON=/usr/bin/python3 bash "$candidate/upgrade.sh"
+    )
+    test -x "$candidate/venv/bin/gunicorn"
+    manage "$candidate" check
+    chown -hR root:root "$candidate"
+    ln -sfn "$candidate" "$app/.next"
+    mv -Tf "$app/.next" "$app/current"
+    touch "$permit"
+    systemctl restart netbox-managed-web netbox-managed-worker
+
+    local attempt
+    for ((attempt=1; attempt<=25; attempt++)); do
+        if check_health; then
+            rm -- "$permit" "$gate"
+            gate=
+            log "NetBox $target opérationnel."
+            return
+        fi
+        sleep 3
+    done
+    die 'La vérification après mise à jour a échoué.'
+}
+
+check_space() {
+    local path used
+    for path in "$backups" "$app" "$data" /var/lib/postgresql; do
+        used=$(df -P "$path" | awk 'NR==2 {sub(/%/,"",$5); print $5}')
+        [[ $used =~ ^[0-9]+$ && $used -lt 85 ]] || die "Disque utilisé à 85 % ou plus : $path."
+    done
+}
+
+if [[ $task = install ]]; then
+    [[ $# = 3 ]] || die 'Usage : install FQDN IP_TRAEFIK'
+    FQDN=$2
+    PROXY_IP=$3
+    label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    [[ ${#FQDN} -le 253 && $FQDN =~ ^$label(\.$label)+$ ]] ||
+        die 'FQDN DNS en minuscules requis.'
+    octet='(0|[1-9][0-9]{0,2})'
+    [[ $PROXY_IP =~ ^$octet(\.$octet){3}$ ]] || die 'Adresse IPv4 Traefik requise.'
+    IFS=. read -r -a octets <<< "$PROXY_IP"
+    for value in "${octets[@]}"; do
+        (( 10#$value <= 255 )) || die 'Adresse IPv4 Traefik hors plage.'
+    done
+    if [[ -f $conf/site.env ]]; then
+        [[ $(cat "$conf/site.env") = "$(printf 'FQDN=%s\nPROXY_IP=%s' "$FQDN" "$PROXY_IP")" ]] ||
+            die 'Les paramètres diffèrent de cette installation.'
+    fi
+    [[ ! -e $data/upgrade.pending ]] || die "Reprise requise : $data/upgrade.pending"
+    prepare_host
+    configure_services
+    if [[ -L $app/current ]]; then
+        systemctl start netbox-managed-web netbox-managed-worker
+        check_health || die 'Contrôle de santé en échec.'
+        log "NetBox $(installed_release) déjà installé."
+    else
+        target=$(latest_release)
+        [[ $target =~ ^v4\.[0-9]+\.[0-9]+$ ]] ||
+            die "Dernière version hors de la branche majeure validée par ce script : $target."
+        check_space
+        deploy "$target"
+    fi
+    exit 0
+fi
+
+[[ -f $conf/site.env ]] || die 'Installation requise.'
+# Fichier généré et lisible uniquement par root.
+source "$conf/site.env"
+[[ ! -e $data/upgrade.pending ]] || die "Reprise requise : $data/upgrade.pending"
+old=$(installed_release)
+[[ $old =~ $version_re ]] || die 'Version installée invalide.'
+
+case "$task" in
+    admin) manage "$app/current" createsuperuser ;;
+    health)
+        check_health || die 'Contrôle NetBox, worker, PostgreSQL, Redis ou HTTP en échec.'
+        check_space
+        log "NetBox $old opérationnel."
+        ;;
+    backup)
+        check_space
+        backup
+        ;;
+    maintenance)
+        check_space
+        backup
+        openssl x509 -in /etc/netbox-tls/fullchain.pem -checkend 1209600 -noout ||
+            die 'Le certificat du serveur NetBox expire dans moins de 14 jours.'
+        check_health || die 'Contrôle de santé en échec.'
+        manage "$app/current" clearsessions
+        find "$backups" -mindepth 1 -maxdepth 1 -type d \
+            -name '????????T??????Z-??????' -mtime +29 -exec rm -rf -- {} +
+        if [[ -e /run/reboot-required ]]; then log 'Debian demande un redémarrage.'; fi
+        log 'Maintenance terminée.'
+        ;;
+    check-update|update|upgrade)
+        if [[ $task = upgrade ]]; then
+            [[ $# = 2 ]] || die 'Usage : upgrade vX.Y.Z'
+            target=$2
+        else
+            target=$(latest_release)
+        fi
+        [[ $target =~ $version_re ]] || die 'Version cible invalide.'
+        if [[ $target = "$old" ]]; then
+            log "NetBox $old est déjà à jour pour cette cible."
+            exit 0
+        fi
+        [[ $(printf '%s\n' "$old" "$target" | sort -V | tail -n 1) = "$target" ]] ||
+            die "Retour de $old vers $target refusé."
+        log "Version installée : $old. Version disponible : $target."
+        [[ $task != check-update ]] || exit 0
+        if [[ ${target%.*} != "${old%.*}" && $task = update ]]; then
+            log 'Changement de branche à valider manuellement. Recherche de correctifs sur la branche installée.'
+            target=$(
+                curl -fsS --retry 3 --connect-timeout 10 --max-time 40 \
+                    'https://api.github.com/repos/netbox-community/netbox/releases?per_page=100' |
+                jq -r --arg branch "${old%.*}." \
+                    '.[] | select(.draft == false and .prerelease == false) |
+                     .tag_name | select(startswith($branch)) | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' |
+                sort -V | tail -n 1
+            )
+            if [[ -z $target || $(printf '%s\n' "$old" "$target" | sort -V | tail -n 1) != "$target" || $target = "$old" ]]; then
+                log 'Aucun correctif plus récent trouvé sur la branche installée.'
+                exit 0
+            fi
+            log "Correctif retenu : $target."
+        fi
+        [[ ${target%%.*} = "${old%%.*}" ]] ||
+            die 'Changement de version majeure hors du périmètre de ce script.'
+        [[ $task != update || ! -e $conf/pause-auto-update ]] ||
+            die 'Les mises à jour automatiques sont suspendues.'
+        check_health || die 'Contrôle préalable en échec.'
+        check_space
+        deploy "$target" "$old"
+        ;;
+    *) usage; exit 2 ;;
+esac
