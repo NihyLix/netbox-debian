@@ -81,10 +81,47 @@ manage() {
 }
 installed_release() { cat "$app/current/.deployed-version"; }
 
+generate_tls() {
+    local san=$1 previous_tls=${2:-}
+    work=$(mktemp -d "${tls_dir}.XXXXXX")
+    openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 365 \
+        -subj '/CN=NetBox' -addext "subjectAltName=$san" \
+        -addext 'basicConstraints=critical,CA:FALSE' \
+        -addext 'keyUsage=critical,digitalSignature,keyEncipherment' \
+        -addext 'extendedKeyUsage=serverAuth' \
+        -keyout "$work/privkey.pem" -out "$work/fullchain.pem"
+    chmod 0600 "$work/privkey.pem"
+    chmod 0644 "$work/fullchain.pem"
+    if [[ -n $previous_tls ]]; then
+        mv -T -- "$tls_dir" "$previous_tls"
+    fi
+    if ! mv -T -- "$work" "$tls_dir"; then
+        if [[ -n $previous_tls ]]; then mv -T -- "$previous_tls" "$tls_dir"; fi
+        die 'Impossible de mettre en place le certificat autosigné.'
+    fi
+    work=
+    log "Certificat autosigné créé pour $NETBOX_HOST."
+}
+
+tls_matches_host() {
+    local cert=$1 identity_check=$2
+    if [[ $identity_check = -verify_hostname ]]; then
+        openssl x509 -in "$cert" -noout -ext subjectAltName | grep -F 'DNS:' >/dev/null ||
+            return 1
+    fi
+    if openssl verify -auth_level 2 -purpose sslserver "$identity_check" "$NETBOX_HOST" \
+        -untrusted "$cert" "$cert"; then
+        return 0
+    fi
+    [[ $(grep -c '^-----BEGIN CERTIFICATE-----$' "$cert") = 1 ]] &&
+        openssl verify -auth_level 2 -check_ss_sig -purpose sslserver "$identity_check" "$NETBOX_HOST" \
+            -trusted "$cert" "$cert"
+}
+
 prepare_tls() {
     local cert="$tls_dir/fullchain.pem" key="$tls_dir/privkey.pem"
     local san="DNS:$NETBOX_HOST" identity_check=-verify_hostname
-    local entry cert_public key_public
+    local entry cert_public key_public previous_identity=-verify_hostname previous_tls
     if (( host_is_ip )); then
         san="IP:$NETBOX_HOST"
         identity_check=-verify_ip
@@ -93,20 +130,7 @@ prepare_tls() {
     [[ ! -L $tls_dir ]] || die 'Le dossier TLS doit être un répertoire local.'
     install -d -o root -g root -m 0700 "$tls_dir"
     entry=$(find "$tls_dir" -mindepth 1 -maxdepth 1 -print -quit)
-    if [[ -z $entry ]]; then
-        work=$(mktemp -d "${tls_dir}.XXXXXX")
-        openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 365 \
-            -subj '/CN=NetBox' -addext "subjectAltName=$san" \
-            -addext 'basicConstraints=critical,CA:FALSE' \
-            -addext 'keyUsage=critical,digitalSignature,keyEncipherment' \
-            -addext 'extendedKeyUsage=serverAuth' \
-            -keyout "$work/privkey.pem" -out "$work/fullchain.pem"
-        chmod 0600 "$work/privkey.pem"
-        chmod 0644 "$work/fullchain.pem"
-        mv -T -- "$work" "$tls_dir"
-        work=
-        log "Certificat autosigné créé pour $NETBOX_HOST."
-    fi
+    if [[ -z $entry ]]; then generate_tls "$san"; fi
 
     [[ -f $cert && ! -L $cert && -s $cert && -f $key && ! -L $key && -s $key ]] ||
         die "Le dossier TLS doit contenir fullchain.pem et privkey.pem."
@@ -119,18 +143,26 @@ prepare_tls() {
         die 'Clé privée PEM invalide ou protégée par un mot de passe.'
     [[ $cert_public = "$key_public" ]] || die 'La clé privée ne correspond pas au certificat.'
 
-    if (( ! host_is_ip )); then
-        openssl x509 -in "$cert" -noout -ext subjectAltName | grep -F 'DNS:' >/dev/null ||
-            die 'Le certificat doit contenir un SAN DNS.'
-    fi
-    if ! openssl verify -auth_level 2 -purpose sslserver "$identity_check" "$NETBOX_HOST" \
-        -untrusted "$cert" "$cert" >/dev/null 2>&1; then
-        openssl verify -auth_level 2 -check_ss_sig -purpose sslserver "$identity_check" "$NETBOX_HOST" \
-            -trusted "$cert" "$cert" >/dev/null 2>&1 &&
-            [[ $(grep -c '^-----BEGIN CERTIFICATE-----$' "$cert") = 1 ]] ||
-            die "Certificat invalide pour $NETBOX_HOST. Vérifier le SAN, les dates et la chaîne de confiance."
+    if ! tls_matches_host "$cert" "$identity_check" >/dev/null 2>&1; then
+        [[ $previous_host =~ ^[0-9]+(\.[0-9]+){3}$ ]] && previous_identity=-verify_ip
+        [[ -n $previous_host && $previous_host != "$NETBOX_HOST" &&
+            $(openssl x509 -in "$cert" -noout -subject -nameopt RFC2253) = 'subject=CN=NetBox' &&
+            $(grep -c '^-----BEGIN CERTIFICATE-----$' "$cert") = 1 ]] &&
+            openssl verify -no_check_time -check_ss_sig -purpose sslserver "$previous_identity" "$previous_host" \
+                -trusted "$cert" "$cert" >/dev/null 2>&1 ||
+            die "Certificat invalide pour $NETBOX_HOST. Fournir un certificat et une clé couvrant cette adresse."
+        previous_tls=$(mktemp -d "${tls_dir}.previous.XXXXXX")
+        generate_tls "$san" "$previous_tls"
+        log "Ancien certificat et clé conservés dans $previous_tls."
     fi
     log "Certificat HTTPS validé pour $NETBOX_HOST."
+}
+
+write_site() {
+    write_file "$conf/site.env" 0600 <<EOF
+NETBOX_HOST=$NETBOX_HOST
+ADMIN_CIDRS="${ADMIN_CIDRS[*]}"
+EOF
 }
 
 prepare_host() {
@@ -167,10 +199,6 @@ prepare_host() {
             printf "API_TOKEN_PEPPERS = {1: '%s'}\n" "$(openssl rand -hex 48)"
         } | write_file "$conf/secrets.py" 0640 netbox
     fi
-    write_file "$conf/site.env" 0600 <<EOF
-NETBOX_HOST=$NETBOX_HOST
-ADMIN_CIDRS="${ADMIN_CIDRS[*]}"
-EOF
     if [[ ! -e $conf/configuration.py ]]; then
         write_file "$conf/configuration.py" 0640 netbox <<EOF
 from pathlib import Path
@@ -195,6 +223,8 @@ SCRIPTS_ROOT = '$data/scripts'
 REPORTS_ROOT = '$data/reports'
 TIME_ZONE = 'Europe/Paris'
 EOF
+    elif [[ -n $migrated_config ]]; then
+        printf '%s\n' "$migrated_config" | write_file "$conf/configuration.py" 0640 netbox
     fi
 
     install -m 0755 "$(readlink -f "${BASH_SOURCE[0]}")" /usr/local/sbin/netbox-deploy.new
@@ -434,17 +464,19 @@ deploy() {
     touch "$permit"
     systemctl restart netbox-managed-web netbox-managed-worker
 
+    wait_health || die 'La vérification après mise à jour a échoué.'
+    rm -- "$permit" "$gate"
+    gate=
+    log "NetBox $target opérationnel."
+}
+
+wait_health() {
     local attempt
     for ((attempt=1; attempt<=25; attempt++)); do
-        if check_health; then
-            rm -- "$permit" "$gate"
-            gate=
-            log "NetBox $target opérationnel."
-            return
-        fi
+        if check_health 2>/dev/null; then return 0; fi
         sleep 3
     done
-    die 'La vérification après mise à jour a échoué.'
+    return 1
 }
 
 check_space() {
@@ -489,17 +521,44 @@ if [[ $task = install ]]; then
         validate_admin_cidr "$cidr"
         ADMIN_CIDRS[index]=$cidr
     done
+    previous_host=
+    migrated_config=
     if [[ -f $conf/site.env ]]; then
         IFS= read -r existing_site < "$conf/site.env"
-        [[ $existing_site = "NETBOX_HOST=$NETBOX_HOST" || $existing_site = "FQDN=$NETBOX_HOST" ]] ||
-            die 'L’adresse d’accès diffère de cette installation.'
+        previous_host=${existing_site#*=}
+    fi
+    if [[ $previous_host = "$NETBOX_HOST" && -f $conf/configuration.py ]]; then
+        configured_host=$(sed -nE "s/^ALLOWED_HOSTS = \\['([a-z0-9.-]+)'\\]$/\\1/p" "$conf/configuration.py")
+        if [[ -n $configured_host && $configured_host != *$'\n'* ]]; then
+            previous_host=$configured_host
+        fi
+    fi
+    if [[ -n $previous_host && $previous_host != "$NETBOX_HOST" && -f $conf/configuration.py ]]; then
+        migrated_config=$(awk -v old="$previous_host" -v new="$NETBOX_HOST" '
+            BEGIN {
+                q = sprintf("%c", 39)
+                host = "ALLOWED_HOSTS = [" q
+                csrf = "CSRF_TRUSTED_ORIGINS = [" q "https://"
+                end = q "]"
+            }
+            $0 == host old end || $0 == host new end { print host new end; hosts++; next }
+            $0 == csrf old end || $0 == csrf new end { print csrf new end; origins++; next }
+            /^[[:space:]]*(ALLOWED_HOSTS|CSRF_TRUSTED_ORIGINS)[[:space:]]*=/ { customized=1 }
+            { print }
+            END { if (customized || hosts != 1 || origins != 1) exit 1 }
+        ' "$conf/configuration.py") || die 'Les paramètres ALLOWED_HOSTS ou CSRF_TRUSTED_ORIGINS ont été personnalisés. Adapter la configuration avant de relancer.'
     fi
     [[ ! -e $data/upgrade.pending ]] || die "Reprise requise : $data/upgrade.pending"
     prepare_host
+    if [[ -z $previous_host || $previous_host = "$NETBOX_HOST" ]]; then write_site; fi
     configure_services
     if [[ -L $app/current ]]; then
-        systemctl start netbox-managed-web netbox-managed-worker
-        check_health || die 'Contrôle de santé en échec.'
+        if [[ -n $migrated_config ]]; then
+            systemctl restart netbox-managed-web netbox-managed-worker
+        else
+            systemctl start netbox-managed-web netbox-managed-worker
+        fi
+        wait_health || die 'Contrôle de santé en échec.'
         log "NetBox $(installed_release) déjà installé."
     else
         target=$(latest_release)
@@ -508,6 +567,7 @@ if [[ $task = install ]]; then
         check_space
         deploy "$target"
     fi
+    write_site
     exit 0
 fi
 

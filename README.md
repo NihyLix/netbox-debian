@@ -81,7 +81,19 @@ Pour changer les accès Web, relancer `install` avec la même valeur de `HOTE_NE
 sudo bash netbox-debian.sh install 192.0.2.20 198.51.100.42
 ```
 
-Sur une installation existante, la relance réapplique la configuration gérée et vérifie l’instance. Elle conserve la version de NetBox, la base, les secrets et la configuration Python. L’adresse d’accès est fixée au premier déploiement. La commande `admin` de la procédure initiale sert à créer le premier compte, une fois NetBox en service.
+Sur une installation existante, la relance réapplique la configuration gérée et vérifie l’instance. Elle conserve la version de NetBox, la base, les secrets et les paramètres applicatifs hors adresse d’accès. La commande `admin` de la procédure initiale sert à créer le premier compte, une fois NetBox en service.
+
+### Passer d’un FQDN à une IPv4
+
+Depuis la console ou une session SSH, relancer la version à jour du script avec l’IPv4 de la VM et la liste complète des sources autorisées.
+
+```bash
+sudo bash netbox-debian.sh install 192.0.2.20 192.0.2.0/28 198.51.100.42
+```
+
+Le script met à jour l’hôte et l’origine HTTPS autorisés, puis redémarre les services applicatifs. L’ancien FQDN cesse d’être accepté. Le certificat existant est réutilisé s’il couvre la nouvelle adresse. Si l’ancien certificat autosigné est reconnu comme celui du script, un nouveau certificat est généré avec le SAN IP et l’ancienne paire reste dans un dossier `/etc/netbox-tls.previous.*` réservé à root. Pour un certificat fourni par l’administrateur qui ne couvre pas l’IP, fournir une paire valide avant la relance.
+
+Depuis un poste autorisé, ouvrir la nouvelle URL HTTPS et vérifier la confiance dans le certificat. En cas d’interruption pendant la bascule, relancer avec la même IPv4 et les mêmes sources.
 
 ### Vérifier depuis le réseau admin
 
@@ -252,8 +264,8 @@ Le script conserve les versions déployées sous `releases`. Avant de retenter l
 
 | Chemin | Rôle |
 | --- | --- |
-| `/etc/netbox-deploy/site.env` | Adresse d’accès et liste des CIDR admin IPv4. Lecture réservée à root. `install` valide la syntaxe, préserve l’adresse d’accès existante et applique la nouvelle liste. |
-| `/etc/netbox-deploy/configuration.py` | Paramètres NetBox. Hôte autorisé (IPv4 ou FQDN), origine CSRF HTTPS, PostgreSQL local, Redis avec bases 0 pour les tâches et 1 pour le cache, connexion obligatoire, session de 8 h, cookies Secure, débogage désactivé, chemins de stockage et fuseau Europe/Paris. Conservé lors d’une réinstallation. |
+| `/etc/netbox-deploy/site.env` | Adresse d’accès et liste des CIDR admin IPv4. Lecture réservée à root. `install` valide la syntaxe, applique l’adresse d’accès et la liste des sources. |
+| `/etc/netbox-deploy/configuration.py` | Paramètres NetBox. Hôte autorisé (IPv4 ou FQDN), origine CSRF HTTPS, PostgreSQL local, Redis avec bases 0 pour les tâches et 1 pour le cache, connexion obligatoire, session de 8 h, cookies Secure, débogage désactivé, chemins de stockage et fuseau Europe/Paris. Lors d’un changement d’adresse, le script réécrit les deux paramètres d’accès gérés. |
 | `/etc/netbox-deploy/secrets.py` | Contient la clé Django et le secret des jetons API, générés localement. Accessible à root et au groupe de service. À conserver avec les sauvegardes de l’instance. |
 | `/etc/nginx/sites-available/netbox-managed` | HTTPS sur TCP 443, TLS 1.2/1.3, taille de requête limitée à 25 Mio, journaux séparés, service statique et proxy local vers Gunicorn. Nginx filtre selon l’adresse réelle de la connexion TCP et reconstruit les en-têtes transmis à Gunicorn à partir de cette adresse. |
 | `/etc/systemd/system/netbox-managed-*.service` et `.timer` | Unités générées par `install`. Les services Web et worker tournent sous le compte `netbox`, avec le système de fichiers principalement en lecture seule et les données applicatives en écriture. Gunicorn utilise 3 processus, 2 threads par processus et un timeout de 120 s. |
