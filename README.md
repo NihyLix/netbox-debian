@@ -14,7 +14,7 @@ Installation native pour une VM Proxmox dédiée. PostgreSQL, Redis, Gunicorn, l
 
 ## 1. Préparer la VM
 
-Les exemples utilisent `192.0.2.0/28` pour le réseau admin, `192.0.2.20` pour la VM et `netbox.example.internal` pour le FQDN. Remplacer ces valeurs par celles de l’environnement.
+Les exemples utilisent `192.0.2.20` pour la VM et `192.0.2.0/28` et `198.51.100.42` comme sources admin. Remplacer ces valeurs par celles de l’environnement.
 
 | Source | Destination | Flux |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ Nginx termine directement le TLS sur la VM côté admin. Il sert les fichiers st
 
 - Debian 13 minimal avec systemd, une IPv4 fixe, une résolution DNS fonctionnelle et un accès sortant aux dépôts Debian, à GitHub et à PyPI. Prévoir 2 vCPU, 4 à 8 Gio de RAM et 40 Gio de disque pour démarrer, puis ajuster selon l’inventaire et les sauvegardes.
 - Sur Stormshield, autoriser TCP 443 vers la VM depuis les réseaux admin et VPN admin concernés. Réserver SSH au réseau d’administration. Utiliser des adresses source distinctes des réseaux utilisateurs si un SNAT intervient. Le backend Web TCP 8001 reste en boucle locale. PostgreSQL utilise un socket Unix côté application et Redis reste en boucle locale avec la configuration Debian par défaut. Vérifier les écoutes avec `ss -lntp`.
-- Créer le DNS interne de NetBox vers l’IPv4 de la VM. Préparer un certificat serveur dont le SAN contient ce FQDN, ainsi que sa chaîne et sa clé, depuis votre PKI. Sur la VM, placer la chaîne dans `/etc/netbox-tls/fullchain.pem` et la clé dans `/etc/netbox-tls/privkey.pem`. Réserver ce dossier à root et appliquer les droits 0600 à la clé.
+- Préparer un certificat serveur depuis votre PKI, avec la chaîne et la clé. Pour accéder à NetBox par IP, inscrire l’IPv4 de la VM dans un SAN de type IP. Si vous préférez utiliser un FQDN, créer un enregistrement DNS interne vers la VM et utiliser un SAN de type DNS. Sur la VM, placer la chaîne dans `/etc/netbox-tls/fullchain.pem` et la clé dans `/etc/netbox-tls/privkey.pem`. Réserver ce dossier à root et appliquer les droits 0600 à la clé.
 - Récupérer le dépôt privé depuis un poste GitHub autorisé et transférer le script sur la VM. L’accès à ce dépôt privé est uniquement nécessaire pour récupérer le script. Les mises à jour NetBox utilisent le dépôt officiel public.
 
 ### Placer le certificat HTTPS
@@ -43,25 +43,25 @@ sudo install -o root -g root -m 0600 ./privkey.pem /etc/netbox-tls/privkey.pem
 sudo openssl x509 -in /etc/netbox-tls/fullchain.pem -noout -subject -issuer -dates -ext subjectAltName
 ```
 
-Le certificat présenté par Nginx doit couvrir le FQDN dans son SAN. Déployer la CA de confiance sur les postes d’administration et sur les sondes HTTPS autorisées, par exemple via une GPO pour les postes du domaine.
+Le certificat présenté par Nginx doit couvrir l’adresse d’accès dans son SAN. Déployer la CA de confiance sur les postes d’administration et sur les sondes HTTPS autorisées, par exemple via une GPO pour les postes du domaine.
 
 ## 2. Installer et vérifier
 
-Depuis le dossier qui contient le script, adapter les deux paramètres et exécuter les commandes dans l’ordre. Attendre la confirmation de la fin de chaque étape. Le premier lancement télécharge l’application, installe ses dépendances et prépare sa base.
+Depuis le dossier qui contient le script, adapter l’adresse de la VM et la liste des sources admin et exécuter les commandes dans l’ordre. Attendre la confirmation de la fin de chaque étape. Le premier lancement télécharge l’application, installe ses dépendances et prépare sa base.
 
 ```bash
-sudo bash netbox-debian.sh install netbox.example.internal 192.0.2.0/28
+sudo bash netbox-debian.sh install 192.0.2.20 192.0.2.0/28 198.51.100.42
 sudo netbox-deploy admin
 sudo netbox-deploy health
 sudo netbox-deploy backup
 systemctl list-timers 'netbox-managed-*' 'apt-daily-upgrade.timer'
 ```
 
-La commande `admin` demande les informations du premier compte de façon interactive. Une nouvelle exécution de `install` avec les mêmes paramètres réapplique les unités et vérifie l’instance, en conservant la base, la version, les secrets et la configuration Python. Le FQDN reste celui du premier déploiement. Pour ajouter ou retirer des réseaux autorisés, relancer `install` avec le même FQDN et la **liste complète** de CIDR admin IPv4, séparés par des espaces. Un hôte individuel utilise un préfixe `/32`. Utiliser l’adresse de réseau pour chaque sous-réseau.
+La commande `admin` demande les informations du premier compte de façon interactive. Une nouvelle exécution de `install` avec les mêmes paramètres réapplique les unités et vérifie l’instance, en conservant la base, la version, les secrets et la configuration Python. Le premier argument fixe l’adresse d’accès à NetBox, sous forme d’IPv4 ou de FQDN. Pour modifier les sources autorisées, relancer `install` avec la même adresse d’accès et la **liste complète** des sources admin, séparées par des espaces. Chaque source peut être une IPv4 seule, un `/32` ou un sous-réseau IPv4 en notation CIDR. Cette liste filtre le Web dans Nginx. Régler les sources SSH dans Stormshield.
 
 ### Vérifier depuis le réseau admin
 
-Ouvrir `https://netbox.example.internal` depuis un poste autorisé. Vérifier la confiance dans le certificat, la connexion et le chargement des ressources statiques. Depuis un réseau non autorisé, le pare-feu doit bloquer le flux ou Nginx répondre 403 si la requête atteint la VM. Après renouvellement du certificat, exécuter `sudo nginx -t && sudo systemctl reload nginx`.
+Ouvrir `https://192.0.2.20` depuis un poste autorisé. Vérifier la confiance dans le certificat, la connexion et le chargement des ressources statiques. Depuis un réseau non autorisé, le pare-feu doit bloquer le flux ou Nginx répondre 403 si la requête atteint la VM. Après renouvellement du certificat, exécuter `sudo nginx -t && sudo systemctl reload nginx`.
 
 ### Passer d’une installation derrière Traefik à l’accès direct admin
 
@@ -85,7 +85,7 @@ Exécuter les commandes ci-dessous avec `sudo`. `help` est disponible sans privi
 
 | Commande | Effet |
 | --- | --- |
-| `bash netbox-debian.sh install FQDN CIDR_ADMIN [CIDR_ADMIN ...]` | Prépare la VM, applique les configurations gérées et installe ou vérifie NetBox. Copie le script sous `/usr/local/sbin/netbox-deploy`. |
+| `bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]` | Prépare la VM, applique les configurations gérées et installe ou vérifie NetBox. Copie le script sous `/usr/local/sbin/netbox-deploy`. |
 | `netbox-deploy help` | Affiche la syntaxe. |
 | `netbox-deploy admin` | Lance la création interactive d’un superutilisateur Django. À réserver à l’initialisation ou à un besoin d’administration identifié. |
 | `netbox-deploy health` | Vérifie les services Web et worker, PostgreSQL, Redis, le HTTP local et l’espace disque. |
@@ -184,10 +184,10 @@ Comparer les fichiers dans ces répertoires. Remettre en place les répertoires 
 
 ### Remettre en service
 
-Adapter `fqdn`. Faire le test local pendant que Nginx maintient le 503 sur l’accès HTTPS admin.
+Adapter `hote_netbox`. Faire le test local pendant que Nginx maintient le 503 sur l’accès HTTPS admin.
 
 ```bash
-fqdn='netbox.example.internal'
+hote_netbox='192.0.2.20'  # Utiliser l’adresse donnée à install.
 ln -sfn "/opt/netbox-managed/releases/$old_release" /opt/netbox-managed/.next
 mv -Tf /opt/netbox-managed/.next /opt/netbox-managed/current
 touch /run/netbox-deploy-allow-start
@@ -195,11 +195,11 @@ systemctl start netbox-managed-web netbox-managed-worker
 systemctl is-active netbox-managed-web netbox-managed-worker
 runuser -u netbox -- psql -X -d netbox -c 'SELECT 1;'
 redis-cli -h 127.0.0.1 ping
-curl -fsS -o /dev/null -w '%{http_code}\n' -H "Host: $fqdn" \
+curl -fsS -o /dev/null -w '%{http_code}\n' -H "Host: $hote_netbox" \
   -H 'X-Forwarded-Proto: https' http://127.0.0.1:8001/login/
 ```
 
-Après obtention de HTTP 200 et validation des services, retirer l’autorisation temporaire puis le marqueur. Tester via le FQDN depuis le réseau admin, se connecter et vérifier quelques objets et pièces jointes. Réactiver uniquement les minuteurs qui étaient précédemment actifs. Si un test échoue avant l’ouverture, supprimer le fichier d’autorisation temporaire, arrêter les services et conserver le marqueur.
+Après obtention de HTTP 200 et validation des services, retirer l’autorisation temporaire puis le marqueur. Tester via l’adresse d’accès depuis le réseau admin, se connecter et vérifier quelques objets et pièces jointes. Réactiver uniquement les minuteurs qui étaient précédemment actifs. Si un test échoue avant l’ouverture, supprimer le fichier d’autorisation temporaire, arrêter les services et conserver le marqueur.
 
 ```bash
 rm /run/netbox-deploy-allow-start /var/lib/netbox-managed/upgrade.pending
@@ -229,8 +229,8 @@ Le script conserve les versions déployées sous `releases`. Avant de retenter l
 
 | Chemin | Rôle |
 | --- | --- |
-| `/etc/netbox-deploy/site.env` | FQDN et liste des CIDR admin IPv4. Lecture réservée à root. `install` valide la syntaxe, préserve le FQDN existant et applique la nouvelle liste. |
-| `/etc/netbox-deploy/configuration.py` | Paramètres NetBox. FQDN autorisé, origine CSRF HTTPS, PostgreSQL local, Redis avec bases 0 pour les tâches et 1 pour le cache, connexion obligatoire, session de 8 h, cookies Secure, débogage désactivé, chemins de stockage et fuseau Europe/Paris. Conservé lors d’une réinstallation. |
+| `/etc/netbox-deploy/site.env` | Adresse d’accès et liste des CIDR admin IPv4. Lecture réservée à root. `install` valide la syntaxe, préserve l’adresse d’accès existante et applique la nouvelle liste. |
+| `/etc/netbox-deploy/configuration.py` | Paramètres NetBox. Hôte autorisé (IPv4 ou FQDN), origine CSRF HTTPS, PostgreSQL local, Redis avec bases 0 pour les tâches et 1 pour le cache, connexion obligatoire, session de 8 h, cookies Secure, débogage désactivé, chemins de stockage et fuseau Europe/Paris. Conservé lors d’une réinstallation. |
 | `/etc/netbox-deploy/secrets.py` | Contient la clé Django et le secret des jetons API, générés localement. Accessible à root et au groupe de service. À conserver avec les sauvegardes de l’instance. |
 | `/etc/nginx/sites-available/netbox-managed` | HTTPS sur TCP 443, TLS 1.2/1.3, taille de requête limitée à 25 Mio, journaux séparés, service statique et proxy local vers Gunicorn. Nginx filtre selon l’adresse réelle de la connexion TCP et reconstruit les en-têtes transmis à Gunicorn à partir de cette adresse. |
 | `/etc/systemd/system/netbox-managed-*.service` et `.timer` | Unités générées par `install`. Les services Web et worker tournent sous le compte `netbox`, avec le système de fichiers principalement en lecture seule et les données applicatives en écriture. Gunicorn utilise 3 processus, 2 threads par processus et un timeout de 120 s. |
@@ -265,7 +265,7 @@ Le script conserve les versions déployées sous `releases`. Avant de retenter l
 
 | Symptôme | Vérification |
 | --- | --- |
-| Installation refusée avant APT | Contrôler Debian 13, systemd, le FQDN en minuscules, les CIDR admin et la clé TLS root:0600. |
+| Installation refusée avant APT | Contrôler Debian 13, systemd, l’adresse d’accès, les sources admin, le SAN du certificat et la clé TLS root:0600. |
 | Erreur GitHub ou pip | Vérifier le DNS, le filtrage sortant et les accès à GitHub, à son API et à PyPI depuis la VM. |
 | Réponse HTTPS 403 | Vérifier l’adresse TCP source réellement vue par Nginx et la comparer aux CIDR admin configurés. |
 | HTTPS inaccessible ou erreur de certificat | Vérifier le DNS interne, l’accès au port 443, l’écoute Nginx, le SAN et la confiance dans la CA depuis le poste admin. |

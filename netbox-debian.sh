@@ -14,7 +14,7 @@ log() { printf '%s %s\n' "$(date -Is)" "$*"; }
 die() { log "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-sudo bash netbox-debian.sh install FQDN CIDR_ADMIN [CIDR_ADMIN ...]
+sudo bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]
 sudo netbox-deploy {backup|health|maintenance|check-update|update|admin}
 sudo netbox-deploy upgrade vX.Y.Z
 HELP
@@ -94,6 +94,11 @@ prepare_host() {
         nginx postgresql redis-server python3-venv python3-dev build-essential \
         libpq-dev libxml2-dev libxslt1-dev libffi-dev libssl-dev zlib1g-dev \
         unattended-upgrades systemd-timesyncd
+    if (( host_is_ip )); then
+        openssl verify -partial_chain -trusted /etc/netbox-tls/fullchain.pem \
+            -purpose sslserver -verify_ip "$NETBOX_HOST" /etc/netbox-tls/fullchain.pem >/dev/null ||
+            die "Le certificat serveur doit être valide et contenir le SAN IP $NETBOX_HOST."
+    fi
     getent passwd netbox >/dev/null || useradd --system --user-group --home-dir "$data" \
         --shell /usr/sbin/nologin netbox
     install -d -m 0755 "$app" "$app/releases" "$data"
@@ -118,7 +123,7 @@ prepare_host() {
         } | write_file "$conf/secrets.py" 0640 netbox
     fi
     write_file "$conf/site.env" 0600 <<EOF
-FQDN=$FQDN
+NETBOX_HOST=$NETBOX_HOST
 ADMIN_CIDRS="${ADMIN_CIDRS[*]}"
 EOF
     if [[ ! -e $conf/configuration.py ]]; then
@@ -126,8 +131,8 @@ EOF
 from pathlib import Path
 
 exec(Path('$conf/secrets.py').read_text())
-ALLOWED_HOSTS = ['$FQDN']
-CSRF_TRUSTED_ORIGINS = ['https://$FQDN']
+ALLOWED_HOSTS = ['$NETBOX_HOST']
+CSRF_TRUSTED_ORIGINS = ['https://$NETBOX_HOST']
 DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql',
                          'NAME': 'netbox', 'USER': 'netbox',
                          'HOST': '/var/run/postgresql'}}
@@ -231,7 +236,7 @@ EOF
 log_format netbox_safe '\$realip_remote_addr [\$time_local] "\$request_method \$uri" \$status \$body_bytes_sent';
 server {
     listen 443 ssl default_server;
-    server_name $FQDN;
+    server_name $NETBOX_HOST;
     ssl_certificate /etc/netbox-tls/fullchain.pem;
     ssl_certificate_key /etc/netbox-tls/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -241,7 +246,7 @@ server {
     error_log /var/log/nginx/netbox-error.log warn;
 
     if (\$netbox_admin_allowed = 0) { return 403; }
-    if (\$host != "$FQDN") { return 444; }
+    if (\$host != "$NETBOX_HOST") { return 444; }
     if (-f $data/upgrade.pending) { return 503; }
 
     location /static/ {
@@ -314,7 +319,7 @@ check_health() {
     [[ $(redis-cli -h 127.0.0.1 ping) = PONG ]] || return 1
     endpoint=http://127.0.0.1:8001/login/
     status=$(curl -fsS --max-time 8 -o /dev/null -w '%{http_code}' \
-        -H "Host: $FQDN" -H 'X-Forwarded-Proto: https' "$endpoint") || return 1
+        -H "Host: $NETBOX_HOST" -H 'X-Forwarded-Proto: https' "$endpoint") || return 1
     [[ $status = 200 ]]
 }
 
@@ -421,19 +426,28 @@ validate_admin_cidr() {
 }
 
 if [[ $task = install ]]; then
-    [[ $# -ge 3 ]] || die 'Usage : install FQDN CIDR_ADMIN [CIDR_ADMIN ...]'
-    FQDN=$2
+    [[ $# -ge 3 ]] || die 'Usage : install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]'
+    NETBOX_HOST=$2
     ADMIN_CIDRS=("${@:3}")
     label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-    [[ ${#FQDN} -le 253 && $FQDN =~ ^$label(\.$label)+$ ]] ||
-        die 'FQDN DNS en minuscules requis.'
-    for cidr in "${ADMIN_CIDRS[@]}"; do
+    host_is_ip=0
+    if [[ $NETBOX_HOST =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+        validate_admin_cidr "$NETBOX_HOST/32"
+        host_is_ip=1
+    else
+        [[ ${#NETBOX_HOST} -le 253 && $NETBOX_HOST =~ ^$label(\.$label)+$ ]] ||
+            die 'Indiquer une IPv4 ou un FQDN DNS en minuscules pour NetBox.'
+    fi
+    for index in "${!ADMIN_CIDRS[@]}"; do
+        cidr=${ADMIN_CIDRS[index]}
+        [[ $cidr = */* ]] || cidr+=/32
         validate_admin_cidr "$cidr"
+        ADMIN_CIDRS[index]=$cidr
     done
     if [[ -f $conf/site.env ]]; then
         IFS= read -r existing_site < "$conf/site.env"
-        [[ $existing_site = "FQDN=$FQDN" ]] ||
-            die 'Le FQDN diffère de cette installation.'
+        [[ $existing_site = "NETBOX_HOST=$NETBOX_HOST" || $existing_site = "FQDN=$NETBOX_HOST" ]] ||
+            die 'L’adresse d’accès diffère de cette installation.'
     fi
     [[ ! -e $data/upgrade.pending ]] || die "Reprise requise : $data/upgrade.pending"
     prepare_host
@@ -455,6 +469,7 @@ fi
 [[ -f $conf/site.env ]] || die 'Installation requise.'
 # Fichier généré et lisible uniquement par root.
 source "$conf/site.env"
+NETBOX_HOST=${NETBOX_HOST:-${FQDN:?Adresse NetBox manquante dans site.env.}}
 [[ ! -e $data/upgrade.pending ]] || die "Reprise requise : $data/upgrade.pending"
 old=$(installed_release)
 [[ $old =~ $version_re ]] || die 'Version installée invalide.'
