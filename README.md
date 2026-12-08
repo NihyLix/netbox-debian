@@ -151,6 +151,22 @@ Pour suspendre `update`, y compris un lancement manuel de cette commande, utilis
 
 La maintenance quotidienne manquée peut s’exécuter au redémarrage grâce à `Persistent=true`. La fenêtre NetBox du dimanche utilise `Persistent=false`. Les services de maintenance et de mise à jour disposent chacun d’un délai systemd de 90 minutes.
 
+### Conserver les plugins lors des mises à jour
+
+Déclarer chaque distribution Python installée pour NetBox dans `/etc/netbox-deploy/local_requirements.txt`, à raison d’une exigence par ligne. Reprendre le nom et la version de distribution indiqués par l’auteur du plugin. Le nom importé dans `PLUGINS` peut différer du nom du paquet.
+
+```bash
+sudo /opt/netbox-managed/current/venv/bin/python -m pip list
+sudoedit /etc/netbox-deploy/local_requirements.txt
+sudoedit /etc/netbox-deploy/configuration.py
+```
+
+Dans le premier fichier, ajouter les exigences sous la forme `nom-du-paquet==X.Y.Z`, avec des versions testées. Dans `configuration.py`, conserver les plugins activés dans `PLUGINS` et leurs réglages dans `PLUGINS_CONFIG`. Si le plugin est déjà actif, ajouter simplement sa distribution au fichier d’exigences. Si un ancien fichier `local_requirements.txt` existe dans le déploiement courant, le script l’utilise tant que le fichier persistant n’existe pas. Le fichier persistant a priorité. Pour les références à des fichiers locaux, utiliser des chemins absolus lisibles par le compte de service.
+
+Avant d’arrêter le service ou de migrer la base, `update` et `upgrade` reconstruisent l’environnement cible, installent les exigences locales sous les contraintes de la version cible, contrôlent les dépendances Python et chargent les plugins activés via `manage.py check`. Si un plugin actif a été installé uniquement dans l’ancien environnement et manque dans le nouveau, ou si NetBox rejette sa compatibilité déclarée, la mise à jour s’arrête à cette étape et l’instance active reste disponible. Consulter `journalctl -t netbox-deploy`, corriger les exigences puis relancer.
+
+`check-update` compare les versions publiées. La vérification des plugins intervient lors de la préparation réelle d’une cible. Les contrôles préalables couvrent l’installation, les dépendances et le chargement. Les migrations propres aux plugins et leur comportement fonctionnel restent à valider sur une instance de recette. Une sauvegarde à froid précède les migrations.
+
 ### Sauvegardes et rétention
 
 Les sauvegardes sont stockées dans `/var/backups/netbox-managed`. Chaque jeu contient un export PostgreSQL, l’archive des fichiers et secrets NetBox, la version et les empreintes SHA-256. La sauvegarde quotidienne est à chaud. En cas d’écriture simultanée d’une pièce jointe, prendre la sauvegarde à froid de la mise à jour comme référence de cohérence. Redis contient les caches et files de tâches. Ces files ne sont pas incluses dans le dump logique. Le certificat HTTPS et sa clé sont gérés à part. Restreindre l’accès aux archives, les répliquer hors VM et tester périodiquement une restauration. Programmer aussi une sauvegarde de la VM et vérifier qu’il englobe les disques applicatifs.
@@ -285,8 +301,8 @@ Le script conserve les versions déployées sous `releases`. Avant de retenter l
 
 1. `latest_release` consulte l’API du projet officiel, puis vérifie que le résultat représente une publication stable. `update` cherche un correctif de la branche installée parmi les 100 publications les plus récentes si la dernière stable appartient à une autre branche.
 2. `deploy` récupère le tag Git, journalise le commit et extrait une copie dans le répertoire de la cible. La configuration Python est raccordée par lien symbolique. Un répertoire cible existant interrompt le déploiement.
-3. Sur une instance existante, le script arrête Web et worker, puis crée une sauvegarde avant migration. Il crée ensuite le marqueur de maintenance.
-4. Le script de montée de version officiel `upgrade.sh` est exécuté sous le compte `netbox` dans la cible. Il prépare le venv, installe les dépendances, migre le schéma et prépare notamment les fichiers statiques. Le script local vérifie que Gunicorn existe, lance `manage.py check`, rend le répertoire à root et bascule `current`.
+3. Le script prépare le venv cible sous le compte de service et vérifie les dépendances locales et le chargement de la configuration. Il utilise le mode sans migration du script officiel lorsqu’il est disponible.
+4. Si les contrôles aboutissent, le script arrête Web et worker sur une instance existante, crée la sauvegarde à froid, puis pose le marqueur de maintenance. Il migre le schéma, prépare notamment les fichiers statiques, rend le répertoire à root et bascule `current`.
 5. Le script démarre les services avec l’autorisation temporaire, puis tente jusqu’à 25 contrôles de santé. Le marqueur disparaît après succès. Une erreur de migration ou un contrôle final en échec demande la procédure de reprise.
 
 ### Sauvegarde et contrôles

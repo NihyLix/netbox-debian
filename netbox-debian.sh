@@ -416,6 +416,61 @@ backup() {
     log "Sauvegarde vérifiée : $destination"
 }
 
+prepare_release() {
+    local candidate=$1 requirements="$conf/local_requirements.txt"
+    if [[ ! -e $requirements ]]; then
+        requirements="$app/current/local_requirements.txt"
+    fi
+    if [[ -f $requirements ]]; then
+        install -m 0640 -o root -g netbox "$requirements" "$candidate/local_requirements.txt"
+        log "Dépendances locales chargées depuis $requirements."
+    fi
+
+    # Les extras sont autorisés dans requirements.txt, mais pas dans un fichier de contraintes pip.
+    sed -E 's/^([[:alnum:]_.-]+)\[[^]]+\]/\1/' "$candidate/requirements.txt" \
+        > "$candidate/core-constraints.txt"
+    chown -hR netbox:netbox "$candidate"
+    log 'Préparation de la version cible et contrôle des extensions avant la bascule.'
+    (
+        umask 022
+        local -a pip_env=(HOME="$data" PIP_NO_CACHE_DIR=1 PIP_CONSTRAINT="$candidate/core-constraints.txt")
+        if grep -Fq -- '--readonly' "$candidate/upgrade.sh"; then
+            as_user env "${pip_env[@]}" PYTHON=/usr/bin/python3 bash "$candidate/upgrade.sh" --readonly
+        else
+            # Les premières versions 4.x n’ont pas de mode sans migration.
+            as_user /usr/bin/python3 -m venv "$candidate/venv" || exit 1
+            local -a requirements_args=(-r "$candidate/requirements.txt")
+            if [[ -s $candidate/local_requirements.txt ]]; then
+                requirements_args+=(-r "$candidate/local_requirements.txt")
+            fi
+            as_user env "${pip_env[@]}" "$candidate/venv/bin/python" -m pip install wheel "${requirements_args[@]}"
+        fi
+    ) || die 'Échec de préparation. Vérifier les dépendances locales et leur compatibilité.'
+    test -x "$candidate/venv/bin/gunicorn" || die 'Serveur applicatif absent de la version cible.'
+    as_user "$candidate/venv/bin/python" -m pip check ||
+        die 'Dépendances Python incompatibles dans la version cible.'
+    manage "$candidate" check ||
+        die 'La version cible ne charge pas la configuration ou les extensions actives. Vérifier local_requirements.txt et la compatibilité des plugins.'
+}
+
+migrate_release() {
+    local candidate=$1
+    manage "$candidate" migrate --no-input
+    manage "$candidate" trace_paths --no-input
+    if grep -Fq rebuild_config_context_cache "$candidate/upgrade.sh"; then
+        manage "$candidate" rebuild_config_context_cache
+    fi
+    if grep -Eq '^zensical==' "$candidate/core-constraints.txt"; then
+        (cd "$candidate" && as_user "$candidate/venv/bin/zensical" build)
+    else
+        (cd "$candidate" && as_user "$candidate/venv/bin/mkdocs" build)
+    fi
+    manage "$candidate" collectstatic --no-input
+    manage "$candidate" remove_stale_contenttypes --no-input
+    manage "$candidate" reindex --lazy
+    manage "$candidate" clearsessions
+}
+
 deploy() {
     local target=$1 old=${2:-} candidate="$app/releases/$1"
     local tree old_umask
@@ -437,6 +492,8 @@ deploy() {
     work=
     ln -s "$conf/configuration.py" "$candidate/netbox/netbox/configuration.py"
 
+    prepare_release "$candidate"
+
     if [[ -n $old ]]; then
         restart_old=1
         systemctl stop netbox-managed-web netbox-managed-worker
@@ -449,14 +506,7 @@ deploy() {
     restart_old=0
 
     printf '%s\n' "$target" > "$candidate/.deployed-version"
-    chown -hR netbox:netbox "$candidate"
-    # Gunicorn est installé par le script upstream des versions prises en charge.
-    (
-        umask 022
-        runuser -u netbox -- env HOME="$data" PIP_NO_CACHE_DIR=1 \
-            PYTHON=/usr/bin/python3 bash "$candidate/upgrade.sh"
-    )
-    test -x "$candidate/venv/bin/gunicorn"
+    migrate_release "$candidate"
     manage "$candidate" check
     chown -hR root:root "$candidate"
     ln -sfn "$candidate" "$app/.next"
