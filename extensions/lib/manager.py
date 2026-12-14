@@ -1830,7 +1830,7 @@ def metrics():
                 .split("=", 1)[1]
             )
             info["certificates"][path.parent.name] = int(ssl.cert_time_to_seconds(expiry))
-    for k in ("versions", "sync-status", "last-action"):
+    for k in ("versions", "sync-status", "inventory-status", "last-action"):
         if (DATA / (k + ".json")).is_file():
             info[k] = json.loads(secure(DATA / (k + ".json")))
     info["last_backup"] = max(
@@ -1872,7 +1872,12 @@ def recent_backup():
 
 
 def dispatch(a):
+    import workflow
+
     op = a.command
+    if op == "inventory" and a.action in ("status", "conflicts", "pause", "resume", "revoke"):
+        workflow.early(sys.modules[__name__], a)
+        return
     if op not in ("recover", "rollback", "status", "metrics", "discovery-stop", "sync-revoke"):
         release_info.restore_locks(MATRIX["netbox"])
     if op == "init":
@@ -1912,6 +1917,8 @@ def dispatch(a):
     if op == "sync-revoke":
         (ETC / "sync.approved").unlink(missing_ok=True)
         ctl("disable", "--now", PREFIX + "sync.timer")
+        return
+    if op == "inventory" and workflow.early(sys.modules[__name__], a):
         return
     c = load_config()
     if op == "diagnose":
@@ -2006,6 +2013,10 @@ def dispatch(a):
     if op.startswith("discovery-"):
         discovery(c, op)
         return
+    if op == "inventory" or (op == "sync-auto" and workflow.advanced()):
+        return workflow.run(sys.modules[__name__], c, a, op == "sync-auto")
+    if op in ("sync", "sync-authorize"):
+        require(not workflow.advanced(), "Politique 2.1 active, utiliser inventory ou révoquer")
     if op == "sync-authorize":
         require(recent_backup(), "Aucune sauvegarde vérifiée récente, lancer backup")
         timing.authorize(sys.modules[__name__], c, a.policy)
@@ -2076,6 +2087,9 @@ def cli():
     rb.add_argument("archive")
     for sp in (rb, sub.add_parser("uninstall")):
         sp.add_argument("--confirm", action="store_true", required=True)
+    import workflow
+
+    workflow.args(sub)
     a = p.parse_args()
     require(os.geteuid() == 0, "Droits root requis")
     syslog.openlog("netbox-integrations")
@@ -2085,7 +2099,7 @@ def cli():
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
-    log("Début " + a.command)
+    log("Début " + a.command + (" " + a.action if a.command == "inventory" else ""))
     owned = not TX.exists()
     try:
         rc = dispatch(a) or 0

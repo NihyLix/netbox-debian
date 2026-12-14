@@ -9,7 +9,6 @@ import socket
 import ssl
 import stat
 import tempfile
-import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,9 +92,10 @@ def host(value):
 
 
 def load_config():
+    from catalog import parse
     from scope import configure
 
-    config = configure(tomllib.loads(secure(ETC / "site.toml")))
+    config = configure(parse(ETC / "site.toml"))
     lines = (BASE / "site.env").read_text().splitlines()
     names = [
         l.partition("=")[2].strip('"') for l in lines if l.startswith(("NETBOX_HOST=", "FQDN="))
@@ -143,7 +143,10 @@ def load_config():
     mapped = [v for v in config["guests"].values() if v]
     require(len(mapped) == len(set(mapped)), "Deux VMID pointent vers le même ID")
     for prefix, v in config["vrfs"].items():
-        ipaddress.ip_network(prefix)
+        try:
+            ipaddress.ip_network(prefix)
+        except ValueError:
+            raise Failure(f"[vrfs] {prefix} : préfixe invalide ou clé mal placée") from None
         require(type(v) is int and v >= 0, "ID VRF invalide")
     return config
 

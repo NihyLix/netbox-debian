@@ -1,0 +1,12 @@
+{
+  "get_facts": {"hostname": "switch-a", "serial_number": "fixture-a", "model": "Dummy", "os_version": "lab"},
+  "get_interfaces": {
+    "eth1": {"is_enabled": true, "is_up": true, "speed": 1000, "mtu": 1500, "native": 17, "trunks": [28]},
+    "ae0": {"is_enabled": true},
+    "eth2": {"lag": "ae0", "lacp": true},
+    "v1": {"is_enabled": true}
+  },
+  "get_vlans": {"17": {"name": "Bleu"}, "28": {"name": "Transit"}},
+  "get_interfaces_ip": {"v1": {"ipv4": {"192.0.2.10": {"prefix_length": 25}}}},
+  "get_lldp_neighbors_detail": {"eth1": [{"remote_system_name": "switch-b", "remote_port": "eth1"}]}
+}

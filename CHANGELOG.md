@@ -1,5 +1,15 @@
 # Journal des modifications
 
+## 2.1 — 14 décembre 2026, en recette
+
+Évolution incrémentale de `7240e9b` sur `main`. Le point de restauration `restore/pre-v2.1-main-7240e9b` conserve le code de départ. Aucune version stable.
+
+- Nouvelle commande `extensions inventory`, fichier complémentaire facultatif et migration sans écrasement. Toutes les catégories sont désactivées initialement. Les politiques V2 restent limitées à leur périmètre antérieur.
+- Prévisualisations ciblées ou globales, exports JSON et CSV, empreintes de plan et de politique distinctes. Registre de propriété et d’observations, conflits, compteurs, reprise et suspension avec le minuteur existant.
+- Adresses invitées QEMU et LXC, gestion des masques, corroboration et priorités explicites. Disques natifs, volumes techniques, changements de contrôleur, croissance et déplacements vérifiables.
+- VRF, préfixes, VLAN et associations contextualisés. Relevés physiques autorisés, lecture Diode limitée, confirmation bidirectionnelle des voisins et création de câbles sous autorisation séparée.
+- Extension du contrôle des données lors des mises à jour aux disques, préfixes et VLAN. Nouveaux scénarios de tests. Lire le [tutoriel](README.md#premier-peuplement-complet-de-netbox), les [limites](extensions/docs/inventaire-21.md) et le [rapport](extensions/docs/validation-21.md).
+
 ## 2.0 — 14 décembre 2026, candidate en recette
 
 Évolution du script natif et de la branche des extensions. Aucun tag stable. Lire la [migration](extensions/docs/migration-v2.md) et le [rapport de validation](extensions/docs/validation.md) avant déploiement.

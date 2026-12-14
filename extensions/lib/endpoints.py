@@ -500,8 +500,28 @@ def inventory_action(c, s, approved, automatic=False):
             and 0 <= time.time() - saved["time"] <= 900,
             "Prévisualisation absente, périmée ou divergente",
         )
+    return batch(c, source, cfg, policy, approved, automatic)
+
+
+def batch(c, source, cfg, policy, approved, automatic, extra=None):
+    cluster = source["cluster"]
+    path = DATA / "preview.json"
     rows = source["rows"]
-    guests, failures = collect(c, cluster, rows)
+    guests, failures = (
+        collect(c, cluster, rows)
+        if not extra
+        or set(c["categories"])
+        & {"vm", "ip", "primary", "disks", "prefixes", "vlans", "cables", "topology"}
+        else ([], [])
+    )
+    if extra:
+        from observations import gather
+
+        extra["observations"] = gather(
+            extra["options"], guests, extra.pop("diode"), extra["categories"]
+        )
+        extra["observations"]["errors"].extend(extra.pop("errors"))
+        extra["observations"]["host_networks"] = c.get("host_networks", {})
     ledger = DATA / ("seen-" + digest([cluster["name"], cfg["netbox_cluster_id"]]) + ".json")
     history = json.loads(secure(ledger)) if ledger.exists() else {}
     seen = {str(row["vmid"]) for row in rows}
@@ -536,8 +556,10 @@ def inventory_action(c, s, approved, automatic=False):
             "Inventaire modifié pendant la collecte, lot reporté",
         )
     result = worker(
-        "inventory",
+        "inventory21" if extra else "inventory",
         {
+            **(extra or {}),
+            "fabric": c.get("fabric", []),
             "config": cfg,
             "guests": accepted,
             "failures": failures,
@@ -556,7 +578,7 @@ def inventory_action(c, s, approved, automatic=False):
                     "pk": result["links"][g["id"]],
                 }
         atomic(ledger, canonical(history))
-    else:
+    elif not extra:
         atomic(path, canonical({"digest": result["digest"], "policy": policy, "time": time.time()}))
     result.update(policy=policy, detected=len(rows), eligible=len(guests), members=cluster["nodes"])
     return result

@@ -126,6 +126,9 @@ def snapshot():
         "virtualization_cluster",
         "virtualization_virtualmachine",
         "virtualization_vminterface",
+        "virtualization_virtualdisk",
+        "ipam_vlan",
+        "ipam_prefix",
         "ipam_ipaddress",
         "ipam_vrf",
         "extras_customfield",
@@ -330,8 +333,11 @@ def run(cmd, p):
         )
         require(q.count() == 1, "Cluster NetBox absent ou ambigu, renseigner netbox_cluster_id")
         return {"id": q.get().pk}
-    if cmd == "inventory":
-        from inventory import reconcile
+    if cmd in ("inventory", "inventory21"):
+        if cmd == "inventory21":
+            from planner import reconcile
+        else:
+            from inventory import reconcile
 
         if not p.get("approve") and not p.get("automatic"):
             return reconcile(p)

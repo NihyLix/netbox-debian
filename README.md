@@ -1,6 +1,6 @@
-# NetBox sur Debian 13 — version 2.0 en recette
+# NetBox sur Debian 13 — version 2.1 en recette
 
-**La validation de bout en bout reste ouverte.** Pour une installation existante, commencer par le [guide de migration](extensions/docs/migration-v2.md). Consulter les [changements de la 2.0](CHANGELOG.md) et les [résultats des essais](extensions/docs/validation.md).
+**La validation sur infrastructure réelle reste ouverte.** Depuis la 2.0, suivre le [premier peuplement complet de NetBox](#premier-peuplement-complet-de-netbox). Pour une version plus ancienne, lire la [migration précédente](extensions/docs/migration-v2.md). Consulter le [journal des modifications](CHANGELOG.md) et les [résultats de la 2.1](extensions/docs/validation-21.md).
 
 Le script installe NetBox en natif sur une VM dédiée. PostgreSQL, Redis, Gunicorn, le worker et Nginx dépendent de systemd. Le socle initial de cette révision est NetBox **4.7.7** avec contrôle du commit Git. Une relance conserve la version effectivement installée. Les commandes de mise à jour assurent la veille et la sélection des correctifs.
 
@@ -17,6 +17,7 @@ Le script installe NetBox en natif sur une VM dédiée. PostgreSQL, Redis, Gunic
 - [7. Durcissement et points de validation](#7-durcissement-et-points-de-validation)
 - [8. Ajouter Proxbox et NetBox Discovery](#8-ajouter-proxbox-et-netbox-discovery)
 - [9. Automatiser les inventaires et la surveillance](#9-automatiser-les-inventaires-et-la-surveillance)
+- [Premier peuplement complet de NetBox](#premier-peuplement-complet-de-netbox)
 
 ## 1. Préparer la VM
 
@@ -512,6 +513,8 @@ La VM émet et révoque un jeton v2 temporaire pour les actions autorisées. Le 
 
 ### 8.7. Première synchronisation contrôlée
 
+Ce parcours et la section 9.2 décrivent le mode historique. Pour les lots sélectifs et les disques, utiliser directement le [parcours 2.1](#premier-peuplement-complet-de-netbox).
+
 En mode manuel par défaut, modifier les sections existantes du TOML. Pour intégrer le cluster entier, suivre directement la [section 9](#9-automatiser-les-inventaires-et-la-surveillance). Exemple fictif avec un invité à créer, un objet existant et deux domaines d’adressage.
 
 ```toml
@@ -748,6 +751,409 @@ bash extensions/tests/audit.sh
 ```
 
 Contrôler aussi les exemples, adresses, noms et journaux par revue humaine. Le scanner ne reconnaît pas toutes les données d’exploitation. En cas de fuite, révoquer ou renouveler immédiatement l’élément concerné et analyser les accès. Toute réécriture de l’historique nécessite une décision explicite.
+
+## Premier peuplement complet de NetBox
+
+La 2.1 est **en recette**. Ce parcours part de la 2.0 avec Proxbox installé. Pour une VM vierge, effectuer les sections 1, 2 et 8 jusqu’à 8.6. Pour une version antérieure à la 2.0, lire aussi la [migration précédente](extensions/docs/migration-v2.md). Valider la procédure sur une copie isolée avant la production. Une installation, une migration du fichier ou un contrôle de santé ne lance aucun import.
+
+### Convention pour les 17 étapes
+
+Utiliser un shell Bash d’administration sur la VM, depuis le clone complet. Le chemin proposé ci-dessous est à adapter au clone existant. Les commandes du gestionnaire s’exécutent sous root, y compris les lectures de secrets. Conserver cette session pour les étapes suivantes. Si le dépôt appartient à un compte de déploiement, exécuter les commandes Git sous ce compte.
+
+```bash
+sudo -i
+umask 077
+cd /opt/src/netbox-debian
+NB=/usr/local/sbin/netbox-deploy
+E=/etc/netbox-integrations
+D=/var/lib/netbox-integrations
+inv() { "$NB" extensions inventory "$@"; }
+```
+
+`inv` est une fonction de cette session. Par exemple, `inv status` exécute `/usr/local/sbin/netbox-deploy extensions inventory status`. Les codes suivants valent pour chaque étape utilisant le gestionnaire.
+
+| Code | Lecture et suite à donner |
+|---|---|
+| 0 | Commande terminée. Lire aussi les lignes ignorées et l’état des sources. Un plan vide peut indiquer une sélection vide. |
+| 1 | Refus ou échec. Contrôler le message, la sauvegarde, le fichier concerné et `extensions diagnose`. Après une coupure, comparer les objets et le registre avant toute reprise. |
+| 2 | Syntaxe de commande invalide. Consulter `inv --help` ou `inv preview --help`. |
+| 3 | Pendant la configuration des extensions, approbation des destinations requise. Suivre la section 8.6 et relancer `extensions configure`. |
+| 4 | Conflit, disparition suspectée ou application partielle. Consulter `inv conflicts`. Après une application, les opérations indépendantes peuvent avoir réussi. Ne pas rejouer le même jeton de plan. |
+
+**Règle de validation pour chaque import manuel**. Lire `"$D/inventory-report.json"` après chaque `preview`. Comparer les ID, les catégories, `before`, `values`, les associations et les conflits avec les sources. Après accord, exécuter le bloc suivant en collant l’empreinte **Plan SHA-256** de cette prévisualisation. Répéter ce bloc uniquement aux étapes qui nécessitent une écriture. Un plan manuel dure au maximum 15 minutes depuis le début de la collecte. Toute nouvelle prévisualisation remplace la précédente. Le moteur relit les sources, vérifie les associations et recalcule le plan sous verrou SQL. Un écart provoque un refus.
+
+```bash
+read -r -p 'Plan SHA-256 relu et approuvé > ' PLAN
+inv apply "$PLAN"
+unset PLAN
+```
+
+`preview` ne modifie aucun objet métier. Il écrit des fichiers privés de revue et effectue les sondes d’accès habituelles. Il ne simule pas chaque validation Django, les signaux, les webhooks ni les politiques locales. Une erreur de validation pendant l’écriture manuelle annule la transaction. Un conflit déjà listé exclut la décision concernée. Préférer une revue ciblée sans conflit. Les rapports contiennent des informations d’infrastructure. Les garder hors Git et limiter leur accès.
+
+### 1. Contrôler l’existant
+
+```bash
+git status --short --branch
+git rev-parse HEAD
+"$NB" status
+"$NB" extensions status
+"$NB" extensions health
+"$NB" extensions versions
+```
+
+Relever les versions, les modules, le cluster et les tâches actives. Conserver les changements locaux avant tout changement de branche. Un code 1 ou un service déclaré actif sans sonde réussie justifie un diagnostic avant migration.
+
+### 2. Sauvegarder et migrer de la V2
+
+Prévoir une courte interruption pour la sauvegarde à froid. Arrêter Orb si Discovery est installé et en cours. Relever l’ID retourné par la sauvegarde et vérifier une restauration sur un clone. Le marqueur de pause des mises à jour doit être conservé pendant la recette.
+
+```bash
+touch /etc/netbox-deploy/pause-auto-update
+"$NB" extensions sync-revoke
+# Seulement si Discovery est installé et en cours
+"$NB" extensions discovery-stop
+"$NB" extensions backup
+git fetch origin main
+git switch main
+git merge --ff-only origin/main
+bash netbox-debian.sh extensions dry-run
+bash netbox-debian.sh extensions configure
+inv migrate
+inv validate
+```
+
+Le `configure` exécuté **depuis le clone** distribue la nouvelle révision du gestionnaire. En cas de code 3, terminer l’approbation avant `migrate`. Un refus Git nécessite de résoudre la divergence du clone sans écraser ses modifications. `sync-revoke` suspend définitivement l’ancienne autorisation jusqu’à une nouvelle revue. La migration crée `/etc/netbox-integrations/inventory.toml` en mode 0600 si absent. Elle conserve `site.toml`, les jetons et tout fichier personnalisé. La sélection initiale est vide. En cas de clé déplacée, corriger la section TOML signalée. Une clé globale écrite après `[vrfs]` appartient à cette table.
+
+### 3. Vérifier les accès et les permissions
+
+```bash
+"$NB" extensions check
+"$NB" extensions health
+"$NB" extensions metrics
+```
+
+Attendre le succès des contrôles NetBox, Proxbox et PVE, du quorum et des destinations approuvées. Le rôle existant `Sys.Audit` et `VM.Audit` couvre le socle et les interfaces LXC. `VM.GuestAgent.Audit` permet la lecture réseau QEMU. `SDN.Audit` est requis seulement avec `sdn = true`. Aucun nouveau privilège par défaut. Voir les [permissions et flux](extensions/docs/exploitation.md). Pour une erreur TLS 92, suivre la section 9.1. Pour un 403, contrôler d’abord l’hôte HTTP, le filtrage, la cible approuvée et les droits des deux identités PVE. Ne jamais ignorer TLS.
+
+### 4. Définir les sources et la sélection
+
+```bash
+editor "$E/site.toml"
+editor "$E/inventory.toml"
+chmod 600 "$E/site.toml" "$E/inventory.toml"
+inv validate
+```
+
+Modifier les sections existantes une seule fois. L’exemple ci-dessous couvre trois nœuds, deux invités nouveaux et une VM déjà connue. Les ID sont fictifs. Laisser `nodes` vide jusqu’à confirmation des équipements de l’étape 8. `enabled = false` sous `[sync]` conserve la sélection manuelle. Activer le minuteur à l’étape 15.
+
+```toml
+# site.toml, racine avant toute section
+cluster_name = "lab"
+expected_nodes = 3
+netbox_cluster_id = 11
+sdn = false
+
+[sync]
+enabled = false
+mode = "manual"
+exclude_ids = [900]
+exclude_ranges = ["950-959"]
+exclude_tags = ["hors-inventaire"]
+
+[guests]
+"821" = 0
+"822" = 0
+"823" = 71
+
+[nodes]
+# "node-a" = 41
+# "node-b" = 42
+# "node-c" = 43
+```
+
+Dans `inventory.toml`, remplacer la ligne `enabled` à la racine. N’activer que les catégories retenues. `enabled` permet la prévisualisation et la demande d’approbation. Il ne suffit pas à autoriser une écriture.
+
+```toml
+enabled = ["vm","ip","disks","vrfs","vlans","prefixes","devices","topology"]
+exclude_interfaces = ["docker*", "821/net9"]
+exclude_networks = ["198.51.100.128/25"]
+```
+
+Utiliser le [modèle minimal](extensions/config/inventory.example.toml) ou le [scénario complet de laboratoire](extensions/config/inventory.lab.toml) avec [CSV](extensions/config/prefixes.example.csv) et relevés [A](extensions/config/switch-a.example.json) et [B](extensions/config/switch-b.example.json). Le scénario complet inclut les catégories sensibles pour démonstration. Ne jamais le déployer tel quel sur un système réel. Les chemins déclarés doivent exister. `validate` contrôle la syntaxe, les types, les relations déclaratives et les sources locales. Les références NetBox et les droits distants se vérifient ensuite par prévisualisation.
+
+### 5. Définir et importer les VRF
+
+Ajouter à la fin de `inventory.toml` les tables nécessaires. Un `id` lie une VRF existante après vérification de son nom, un RD identifie une VRF à créer ou à retrouver. Réserver `global` à la table globale. Voici deux exemples indépendants.
+
+```toml
+[[routing]]
+key = "blue"
+name = "Exemple bleu"
+rd = "64512:101"
+
+[[routing]]
+key = "red"
+name = "Exemple rouge"
+id = 12
+
+[[context]]
+bridge = "br-a"
+site = 1
+group = 1
+vrf = "blue"
+
+[[context]]
+bridge = "br-b"
+site = 2
+group = 2
+vrf = "red"
+```
+
+```bash
+inv validate
+inv preview --only vrfs
+less "$D/inventory-report.json"
+```
+
+Appliquer le plan relu avec le bloc de validation. Un nom homonyme avec un RD différent exige une décision sur l’association. Les anciennes règles `[vrfs]` de `site.toml` restent utilisables. Le préfixe le plus spécifique s’applique en l’absence de contexte explicite et non ambigu. Un réseau inconnu est signalé, sans affectation globale implicite.
+
+### 6. Importer les VLAN
+
+Les sites et groupes doivent exister dans NetBox. Pour une VM sans site, choisir un groupe dont la portée est le site voulu. Le VLAN est alors porté par ce groupe sans site direct incompatible. Associer les noms confirmés aux VID détectés sans nom.
+
+```toml
+[[vlan]]
+vid = 17
+name = "Bleu"
+site = 1
+group = 1
+
+[[vlan]]
+vid = 17
+name = "Rouge"
+site = 2
+group = 2
+```
+
+```bash
+inv preview --only vlans
+```
+
+Vérifier puis appliquer le plan. Les deux VID 17 sont distincts. Un VNI VXLAN ne crée aucun VLAN. Le moteur conserve un VID sans nom en observation. En cas de conflit, vérifier groupe, site, nom et source. Les associations aux ports encore absents seront revues après leur création.
+
+### 7. Importer les sous-réseaux
+
+Choisir TOML, CSV ou les deux sans doubler une même déclaration. Exemple TOML à ajouter à la fin du fichier.
+
+```toml
+[[subnet]]
+prefix = "192.0.2.0/24"
+vrf = "blue"
+status = "container"
+
+[[subnet]]
+prefix = "192.0.2.0/25"
+vrf = "blue"
+site = 1
+group = 1
+vid = 17
+gateway = "192.0.2.1"
+```
+
+Pour le CSV, préparer une copie UTF-8 du modèle hors du dépôt, garder l’en-tête et remplacer chaque valeur par des données validées. Définir `csv = "/etc/netbox-integrations/prefixes.csv"` à la racine. Ne pas activer les lignes fictives.
+
+```bash
+inv validate
+inv preview --only prefixes --format json > /root/plan-prefixes.json
+less /root/plan-prefixes.json
+```
+
+Le champ `digest` du JSON est l’empreinte du plan. Appliquer après contrôle du masque, des doublons, du rôle et des associations. NetBox calcule la hiérarchie dans chaque VRF. Les /31 et /127 sont admis. Une adresse isolée sans masque, une route par défaut et un masque hôte ne déclenchent aucune déduction de réseau. La passerelle est conservée comme observation. Corriger un parent réservé ou une divergence de portée avant toute application.
+
+### 8. Associer les nœuds physiques
+
+```bash
+editor "$E/site.toml"
+inv validate
+inv preview --only vm
+```
+
+Renseigner `[nodes]` avec le nom exact de chaque nœud et l’ID de son équipement existant, comme à l’étape 4. Vérifier son rattachement au cluster. En l’absence de preuve, laisser l’entrée absente. Relire le champ `device_id` avant création. Cette étape ne crée aucun serveur par son nom.
+
+### 9. Importer les VM et les conteneurs
+
+```bash
+inv preview --only vm
+inv conflicts
+```
+
+Contrôler les VMID, identités de génération, MAC, CPU, mémoire, état et nœud. Appliquer le plan. La catégorie `vm` inclut les interfaces virtuelles et leur MAC. L’ID 0 autorise une création si aucune collision n’est détectée. Un équipement homonyme, une MAC ambiguë ou un VMID réutilisé demande une vérification. Pour une VM manuelle, renseigner l’ID exact dans `[guests]`. Ses champs manuels restent protégés.
+
+### 10. Importer les disques
+
+```bash
+inv preview --only disks
+less "$D/inventory-report.json"
+```
+
+Comparer `guests[].drives` avec la configuration courante. Sur une VM de test, `scsi0` sur `store-a` de 10 Gio et `sata2` sur `store-b` de 512 Mio doivent donner deux disques. Un conteneur peut avoir `rootfs` et `mp0` sur deux stockages. Les contrôleurs IDE, SATA, SCSI et VirtIO sont reconnus. Le nom NetBox est stable, la description indique le contrôleur et le volume. Le rapport détaille taille, cache, format, série, options et montage quand disponibles. Appliquer après avoir contrôlé les exclusions.
+
+NetBox agrège les `VirtualDisk`. Chaque capacité est arrondie au Mo ou au Mio supérieur selon `DISK_BASE_UNIT`. Le rapport garde les octets et la base. `maxdisk` ne sert pas au calcul. L’occupation Ceph et l’usage dans le système de fichiers invité restent inconnus. Un total manuel ou un disque non géré bloque la prise en charge de cette VM. Vérifier toute disparition. Pour un déplacement sans série stable, déclarer uniquement après confirmation `[[storage]]` comme dans le modèle complet. Aucun disque existant n’est supprimé ou réduit.
+
+### 11. Associer interfaces et adresses IP
+
+```bash
+inv preview --only ip,vrfs,vlans
+```
+
+Appliquer après vérification de la MAC et du contexte de chaque adresse. Ce lot autorise aussi les créations de VLAN et de VRF affichées. Utiliser `--only ip` pour limiter les écritures aux adresses. Deux interfaces sur `br-a` et `br-b` peuvent porter la même IPv4 dans deux VRF. Plusieurs IP sur `net0` restent distinctes. Une IP déjà affectée ailleurs ou sans propriétaire vérifiable reste en conflit. Une VM arrêtée garde son historique. Vérifier `warnings`, `evidence` et `missing` avant de conclure à un changement DHCP.
+
+Pour renseigner une principale absente, ajouter `primary` dans `enabled` puis les règles ci-dessous. La première règle qui donne une priorité unique par famille gagne. En cas d’égalité au meilleur rang, corriger les règles. Une principale renseignée reste intacte.
+
+```toml
+[[priority]]
+prefix = "192.0.2.90/32"
+interface = "net0"
+vid = 17
+vrf = "blue"
+
+[[priority]]
+interface = "eth0"
+vrf = "red"
+```
+
+```bash
+inv preview --only primary
+```
+
+### 12. Découvrir les équipements
+
+Utiliser uniquement les cibles autorisées de la section 8.8. Pour Orb, installer les secrets et les clés d’hôte vérifiées, définir les politiques, puis exécuter les commandes suivantes si Discovery est installé. Une modification des paramètres Orb demande un `configure`, agent arrêté.
+
+```bash
+"$NB" extensions discovery-start
+"$NB" extensions discovery-report
+# Après la collecte ponctuelle
+"$NB" extensions discovery-stop
+```
+
+Pour exploiter des entités Diode récentes, poser `diode = true` à la racine et déclarer la source exacte relevée dans `discovery-report`. Exemple à adapter.
+
+```toml
+[[device]]
+key = "a"
+name = "switch-a"
+serial = "fixture-a"
+site = 1
+source = "diode"
+feed = "source-de-laboratoire"
+model = 1
+role = 1
+ports = { eth1 = "1000base-t" }
+```
+
+Autre entrée prise en charge, les relevés locaux des deux équipements du modèle complet, déposés en mode 0600 par un collecteur autorisé. Le [contrat des sources](extensions/docs/inventaire-21.md) décrit leur normalisation. Un relevé sans série concordante, périmé ou inaccessible produit un diagnostic. L’observation ICMP seule ne permet aucune attribution de port.
+
+```bash
+inv validate
+inv preview --only devices
+```
+
+Appliquer après contrôle des modèles et rôles. Pour les interfaces créées par un modèle d’équipement, confirmer leurs ID dans `bindings` si la MAC ne suffit pas. Refaire une prévisualisation `--only devices,vlans` pour les associations.
+
+### 13. Prévisualiser la topologie
+
+```bash
+inv preview --only topology --format csv > /root/topologie.csv
+inv conflicts
+less "$D/inventory-report.json"
+```
+
+Les états sont `confirmé`, `probable`, `incertain` et `conflictuel`. La topologie seule n’écrit aucun câble. Vérifier les identités, le sens des relevés, les membres de LAG et les connexions existantes. Un bridge ou une MAC ne constitue pas une preuve de câblage.
+
+### 14. Valider les changements
+
+Pour créer des câbles, ajouter explicitement `cables` à la liste `enabled`, puis examiner un lot dédié. Les deux ports physiques doivent déjà exister. La relation LLDP ou CDP doit être réciproque, sans ambiguïté ni occupation incompatible. Un lien remonté uniquement par Diode reste une piste. Aucun type de média n’est déduit.
+
+```bash
+inv preview --only topology,cables
+```
+
+Utiliser le bloc de validation en tête de chapitre. Retirer ensuite `cables` de `enabled` si son usage est ponctuel. Pour une revue globale, lancer `inv preview` sans `--only`. Le même bloc `inv apply` permet alors une application globale après examen de toutes les propositions.
+
+### 15. Activer les synchronisations automatiques
+
+Dans `site.toml`, définir `[sync]` avec `enabled = true` et `mode = "all"` pour inclure les futurs invités du cluster, ou `"list"` avec `ids`, ou `"ranges"` avec `ranges`. Conserver les exclusions. Valider à nouveau le fichier puis examiner les changements. La commande `authorize` remplace la politique 2.1 précédente pour le périmètre exact de la revue. Utiliser **Politique SHA-256**, distincte de l’empreinte ponctuelle.
+
+```bash
+editor "$E/site.toml"
+inv validate
+inv preview --only vm,ip,disks,vrfs,vlans,prefixes,devices,topology
+# Après revue du plan et du périmètre
+read -r -p 'Politique SHA-256 approuvée > ' POLITIQUE
+inv authorize "$POLITIQUE"
+unset POLITIQUE
+systemctl list-timers netbox-integrations-sync.timer
+inv status
+```
+
+Cette sélection exclut les câbles et les principales. Pour une politique complète incluant ces deux catégories, les activer explicitement et refaire la revue avec `inv preview` sans filtre. Ne jamais approuver une empreinte extraite automatiquement. Le minuteur mutualise les collectes dues. Le fichier privé `sync.approved` lie la politique au cluster, aux destinations, aux associations, aux options et aux déclarations, CSV compris. Un changement impose une nouvelle revue. Les relevés d’équipements peuvent évoluer dans le périmètre autorisé. Aucune reconstruction de NetBox pour ces réglages. Une sauvegarde vérifiée de moins de 36 heures est obligatoire à l’autorisation et à l’écriture.
+
+### 16. Vérifier le rejeu
+
+```bash
+inv status
+inv preview --only vm,ip,disks,vrfs,vlans,prefixes,devices,topology
+inv conflicts
+"$NB" extensions metrics
+journalctl -u netbox-integrations-sync.service --since today --no-pager
+```
+
+À sources identiques, attendre `created = 0`, `updated = 0` et `deleted = 0`. Vérifier les conflits et les éléments ignorés même si les compteurs d’écriture sont nuls. Une nouvelle interface créée par le modèle d’un équipement ou une IP DHCP modifiée peut nécessiter un autre cycle. Une synchronisation automatique invalide le plan manuel en attente.
+
+### 17. Vérifier le résultat dans NetBox
+
+```bash
+"$NB" extensions health
+inv status
+"$NB" extensions versions
+```
+
+Contrôler quelques VM dans Virtualization, leurs disques, interfaces, adresses et principales. Dans IPAM, rechercher un même VID et un préfixe dans chacun des deux contextes. Dans DCIM, vérifier le parent de LAG et les extrémités d’un câble. Dans Topology Views, sélectionner le groupe habituel et les câbles physiques. Comparer les positions et champs personnalisés aux témoins d’avant import. Ces vérifications visuelles complètent les sondes et n’effectuent aucune configuration.
+
+### Référence de la configuration 2.1
+
+| Clé ou table | Valeur initiale et domaine |
+|---|---|
+| `enabled` | Liste vide. Catégories uniques `vm`, `ip`, `primary`, `disks`, `vrfs`, `vlans`, `prefixes`, `devices`, `topology`, `cables`. |
+| `workers`, `timeout`, `attempts` | 2 travailleurs de collecte invités (1 à 8), 20 secondes par requête directe PVE (3 à 60), 2 tentatives (1 à 3). Pas de répétition automatique des refus d’authentification. |
+| `disk_classes` | `["data","rootfs","mount"]`. Ajouter `efi` ou `tpm` si souhaité. Les autres catégories techniques, bind mounts et tailles absentes restent descriptifs. |
+| `exclude_interfaces`, `exclude_networks` | Listes vides. Motifs sensibles à la casse sur interface, nom invité ou `VMID/interface` et CIDR IPv4 ou IPv6. Filtrent l’exploitation des adresses, sans effacer les interfaces. |
+| `diode`, `max_age` | `false` et 480 minutes (1 à 1 440). Le délai borne les relevés JSON et les observations Diode utilisés. |
+| `csv` | Chaîne vide, ou chemin absolu vers un CSV privé au format fourni. Champs vides facultatifs, entiers décimaux. |
+| `[minutes]` | De 1 à 10 080 minutes par clé. `vm`, `ip` et `primary` à 5. `disks` à 15. `vrfs`, `vlans`, `prefixes` et `conflicts` à 60. `devices`, `topology` et `cables` à 360. Les intervalles sont des minima, la durée de collecte et le verrou retardent éventuellement le prochain passage. |
+| `[[routing]]` | `key`, `name`, puis `id` existant ou `rd` vérifié. `description` facultative à la création. |
+| `[[context]]` | Exactement un `bridge` ou une clé `device`. `interface` et `vid` facultatifs pour préciser la sélection. Indiquer `vrf`, `site` ou `group`. La règle la plus précise doit être unique. Répéter tous ses champs, sans héritage implicite. |
+| `[[vlan]]` | `vid` de 1 à 4094, `name` et `site` ou `group`. `description` facultative et `status` parmi `active` par défaut, `reserved` et `deprecated`. |
+| `[[subnet]]` | `prefix` CIDR canonique et `vrf` explicite. `site`, `group`, `vid`, `role`, `gateway`, `description` et `status` facultatifs. Mêmes statuts que VLAN avec `container` en plus. |
+| `[[priority]]` | Au moins un critère parmi `prefix`, `vrf`, `vid` et `interface` (motif). Les critères d’une règle sont cumulatifs. Aucune règle initiale. |
+| `[[storage]]` | `vmid` entier, `volume` actuel et `alias` égal à l’ancien identifiant complet. Utiliser après vérification du déplacement. |
+| `[[device]]` | `key` unique, `name` exact, `serial`, `site`, `id` existant ou `model` et `role`. `source` vaut `napalm` par défaut, `snmpv3`, `ssh`, `manual` avec `file`, ou `diode` avec `feed`. `ports` associe les noms aux types NetBox, `bindings` aux ID existants. |
+| `[[observation]]` | `file` absolu et `source` parmi `arp`, `dhcp`, `discovery`. Voir le contrat JSON. |
+
+Toutes les tables répétées sont vides par défaut. Les ID de site, groupe, modèle, rôle, interface et objet sont des entiers NetBox strictement positifs. Les valeurs 0 permises par la V2 sont documentées en section 8.4. Les secrets ne figurent jamais dans ces tables.
+
+### Exploitation et arrêt
+
+```bash
+inv pause
+inv status
+# Après analyse et contrôle des accès
+inv resume
+# Pour supprimer l’autorisation et désactiver le minuteur
+inv revoke
+```
+
+La pause bloque aussi l’application manuelle. Elle conserve la possibilité de prévisualiser. `resume` réarme une politique existante, `revoke` exige une nouvelle approbation. Le minuteur V2 reste unique. Les commandes historiques restent disponibles pour leur périmètre d’origine. Révoquer la politique active avant de changer de mode d’écriture. Les [contrats, limites et diagnostics](extensions/docs/inventaire-21.md), la [restauration et désinstallation](extensions/docs/exploitation.md#restaurer-et-désinstaller) et le [rapport 2.1](extensions/docs/validation-21.md) complètent ce parcours.
 
 ## Références
 

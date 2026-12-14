@@ -1,0 +1,24 @@
+# Fichier complémentaire 2.1, aucune autorisation implicite.
+enabled = [] # vm, ip, primary, disks, vrfs, vlans, prefixes, devices, topology, cables
+workers = 2
+timeout = 20
+attempts = 2
+disk_classes = ["data", "rootfs", "mount"]
+exclude_interfaces = []
+exclude_networks = []
+csv = "" # fichier de préfixes, chemin absolu
+diode = false
+max_age = 480
+[minutes]
+vm = 5
+ip = 5
+primary = 5
+disks = 15
+vrfs = 60
+vlans = 60
+prefixes = 60
+devices = 360
+topology = 360
+cables = 360
+conflicts = 60
+# Voir inventory.lab.toml pour les tables facultatives.

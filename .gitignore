@@ -39,3 +39,16 @@ __pycache__/
 backups/
 runtime/
 local/
+
+# Relevés et politiques hors du dépôt
+inventory.toml
+inventory-*.json
+owners-*.json
+seen-*.json
+*.approved
+*.csv
+!extensions/config/prefixes.example.csv
+extensions/config/*.json
+!extensions/config/*.example.json
+*.jsonl
+*.report

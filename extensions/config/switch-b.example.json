@@ -1,0 +1,6 @@
+{
+  "get_facts": {"hostname": "switch-b", "serial_number": "fixture-b"},
+  "get_interfaces": {"eth1": {"is_enabled": true, "is_up": true, "speed": 1000, "native": 17}},
+  "get_vlans": {"17": {"name": "Rouge"}},
+  "get_lldp_neighbors_detail": {"eth1": [{"remote_system_name": "switch-a", "remote_port": "eth1"}]}
+}

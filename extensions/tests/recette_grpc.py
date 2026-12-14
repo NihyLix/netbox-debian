@@ -23,6 +23,11 @@ def page(q, context):
         state=2,
         object_type="ipam.ipaddress",
     )
+    item.entity.port.device.name = "switch-a"
+    item.entity.port.device.serial = "fixture-a"
+    item.entity.port.name = "eth1"
+    item.entity.port.native.vid = 17
+    item.entity.port.native.name = "Bleu"
     item.changes.add(
         object_type="ipam.ipaddress", object_primary_value="192.0.2.1/32", change_type="create"
     )
@@ -77,6 +82,9 @@ with tempfile.TemporaryDirectory() as d:
         assert all(
             x["state"] == "OPEN" and x["changes"][0]["identity"] == "192.0.2.1/32" for x in data
         )
+        event = diode_read.fetch("simulated", cert.read_bytes(), "inventory")[0]
+        assert event["facts"]["port"]["native"] == 17
+        assert event["facts"]["port"]["device"]["serial"] == "fixture-a"
         print("Lecture gRPC simulée, TLS, authentification et pagination OK")
     finally:
         server.stop(0).wait()

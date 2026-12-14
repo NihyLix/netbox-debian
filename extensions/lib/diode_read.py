@@ -36,6 +36,37 @@ def messages():
             else:
                 field.type = typ
 
+    # Projection limitée de ingester.proto. Aucun commentaire, secret, champ libre de métadonnées.
+    schema("Mac", [("address", 1, 9, False)])
+    schema("Model", [("model", 3, 9, False)])
+    schema("Device", [("name", 1, 9, False), ("serial", 6, 9, False), ("model", 2, "Model", False)])
+    schema("Vlan", [("vid", 3, 3, False), ("name", 4, 9, False)])
+    schema(
+        "Port",
+        [
+            ("device", 1, "Device", False),
+            ("name", 3, 9, False),
+            ("type", 5, 9, False),
+            ("lag", 9, "Port", False),
+            ("mtu", 10, 3, False),
+            ("mac", 11, "Mac", False),
+            ("speed", 12, 3, False),
+            ("native", 25, "Vlan", False),
+            ("trunks", 33, "Vlan", True),
+        ],
+    )
+    schema("End", [("port", 35, "Port", False)])
+    schema("Cable", [("a", 2, "End", True), ("b", 3, "End", True)])
+    schema("Ip", [("address", 1, 9, False), ("port", 7, "Port", False)])
+    schema(
+        "Entity",
+        [
+            ("device", 22, "Device", False),
+            ("port", 36, "Port", False),
+            ("ip", 31, "Ip", False),
+            ("cable", 5, "Cable", False),
+        ],
+    )
     schema("Query", [("page_size", 1, 5, False), ("page_token", 2, 9, False)])
     schema(
         "Change",
@@ -53,6 +84,7 @@ def messages():
             ("source", 5, 9, False),
             ("state", 6, 5, False),
             ("object_type", 7, 9, False),
+            ("entity", 9, "Entity", False),
             ("changes", 11, "Change", True),
         ],
     )
@@ -63,6 +95,37 @@ def messages():
         message_factory.GetMessageClass(pool.FindMessageTypeByName("inventory." + n))
         for n in ("Query", "Reply")
     ]
+
+
+def projection(e):
+    def device(d):
+        return dict(name=d.name, serial=d.serial, model=d.model.model)
+
+    def port(p):
+        return dict(device=device(p.device), name=p.name)
+
+    if e.HasField("device"):
+        return {"device": device(e.device)}
+    if e.HasField("port"):
+        p = e.port
+        return {
+            "port": port(p)
+            | dict(
+                type=p.type,
+                lag=p.lag.name,
+                mtu=p.mtu,
+                mac=p.mac.address,
+                speed=p.speed,
+                native=p.native.vid,
+                trunks=[v.vid for v in p.trunks],
+                vlans={str(v.vid): v.name for v in [p.native, *p.trunks] if v.vid and v.name},
+            )
+        }
+    if e.HasField("cable") and len(e.cable.a) == len(e.cable.b) == 1:
+        return {"link": [port(e.cable.a[0].port), port(e.cable.b[0].port)]}
+    if e.HasField("ip"):
+        return {"address": e.ip.address, "mac": e.ip.port.mac.address}
+    return {}
 
 
 def fetch(token, cert, report):
@@ -85,6 +148,7 @@ def fetch(token, cert, report):
             for item in data.deviations:
                 result.append(
                     {
+                        **({"facts": projection(item.entity)} if report == "inventory" else {}),
                         "id": item.id,
                         "ts": item.ingestion_ts,
                         "state": STATES.get(item.state, str(item.state)),

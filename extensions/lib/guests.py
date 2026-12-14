@@ -2,7 +2,10 @@
 
 import ipaddress
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 
+import probes
 from common import Failure, digest, request, require, secure
 from scope import selected
 
@@ -62,9 +65,22 @@ def networks(config, kind, agent):
 def pve_call(c, path):
     token = secure(c["pve_secret_file"])
     headers = {"Authorization": f"PVEAPIToken={c['pve_user']}!{c['pve_token_name']}={token}"}
-    return request(
-        f"https://{c['pve_host']}:8006/api2/json{path}", headers=headers, ca=c["trust_file"], pve=c
-    )["data"]
+    limits = c.get("limits", {})
+    for i in range(limits.get("attempts", 1)):
+        try:
+            return request(
+                f"https://{c['pve_host']}:8006/api2/json{path}",
+                headers=headers,
+                ca=c["trust_file"],
+                pve=c,
+                timeout=limits.get("timeout", 20),
+            )["data"]
+        except Failure as err:
+            if i + 1 >= limits.get("attempts", 1) or not re.search(
+                r"HTTP (429|50[234])|Transport réseau|Délai réseau", str(err)
+            ):
+                raise
+            time.sleep(2**i)
 
 
 def check_pve(c):
@@ -131,10 +147,13 @@ def collect_one(c, row, cluster):
     if conf.get("template") or not selected(c, vmid, conf.get("tags")):
         return None
     require(not conf.get("lock"), "Invité verrouillé ou en migration")
+    advanced = "limits" in c
+    live = not advanced or set(c["categories"]) & {"ip", "primary", "prefixes"}
     agent = []
     warnings = []
     if (
-        kind == "qemu"
+        live
+        and kind == "qemu"
         and row.get("status") == "running"
         and str(conf.get("agent", "")).split(",")[0] in ("1", "enabled=1")
     ):
@@ -142,9 +161,16 @@ def collect_one(c, row, cluster):
             agent = pve_call(c, prefix + "/agent/network-get-interfaces")["result"]
         except Failure:
             warnings.append("Agent invité indisponible")
+    if advanced and live and kind == "lxc" and row.get("status") == "running":
+        try:
+            agent = pve_call(c, prefix + "/interfaces")
+        except Failure:
+            warnings.append("Interfaces courantes LXC indisponibles")
     name = conf.get("hostname" if kind == "lxc" else "name") or row.get("name")
     require(name and (not row.get("name") or name == row["name"]), "Nom absent ou incohérent")
-    nics = networks(conf, kind, agent)
+    nics = networks(conf, kind, [] if advanced else agent)
+    if advanced:
+        probes.facts(nics, conf, kind, agent, warnings)
     uid = row.get("uid") or conf.get("uid")
     uuid = re.search(r"(?:^|,)uuid=([0-9a-fA-F-]{36})(?:,|$)", conf.get("smbios1", ""))
     created = re.search(r"(?:^|,)ctime=(\d+)", conf.get("meta", ""))
@@ -184,6 +210,11 @@ def collect_one(c, row, cluster):
         if any(identity.values())
         else None,
         "resources": resources,
+        **(
+            {"drives": probes.drives(conf, kind), "memory_bytes": row.get("maxmem")}
+            if advanced
+            else {}
+        ),
         "root_disk_bytes": row.get("maxdisk"),
     }
 
@@ -192,21 +223,28 @@ def collect(c, cluster, rows):
     results = []
     failures = []
     seen = set()
+    queue = []
     for row in sorted(rows, key=lambda a: int(a["vmid"])):
         vmid = str(row["vmid"])
         require(vmid not in seen and re.fullmatch("[1-9][0-9]*", vmid), "VMID ambigu")
         seen.add(vmid)
-        if row.get("template") or not selected(c, vmid, row.get("tags")):
-            continue
+        if not row.get("template") and selected(c, vmid, row.get("tags")):
+            queue.append(row)
+
+    def one(row):
         try:
-            guest = collect_one(c, row, cluster)
+            return collect_one(c, row, cluster), None
+        except (Failure, ValueError, TypeError, KeyError) as err:
+            return None, str(row["vmid"]) + ": " + (
+                str(err) if isinstance(err, Failure) else "Données invité incohérentes"
+            )
+
+    with ThreadPoolExecutor(max_workers=c.get("limits", {}).get("workers", 1)) as pool:
+        for guest, error in pool.map(one, queue):
+            if error:
+                failures.append(error)
             if guest:
                 results.append(guest)
-        except (Failure, ValueError, TypeError, KeyError) as err:
-            failures.append(
-                f"{vmid}: "
-                + (str(err) if isinstance(err, Failure) else "Données invité incohérentes")
-            )
     missing = (
         set(c["guests"])
         if c["sync"]["mode"] == "manual"
@@ -215,9 +253,67 @@ def collect(c, cluster, rows):
         else set()
     ) - seen
     failures.extend(f"{i}: introuvable" for i in sorted(missing) if selected(c, i))
-    if c.get("sdn"):
-        zones = {z["zone"]: z["type"] for z in pve_call(c, "/cluster/sdn/zones?running=1")}
-        nets = {n["vnet"]: n for n in pve_call(c, "/cluster/sdn/vnets?running=1")}
+    advanced = "limits" in c
+    network = advanced and bool(set(c["categories"]) & {"topology", "vlans", "prefixes", "cables"})
+    if network:
+        # Ces objets décrivent des liens logiques, jamais des terminaisons de câble.
+        keep = (
+            "iface",
+            "type",
+            "active",
+            "mtu",
+            "bridge_ports",
+            "bridge_vlan_aware",
+            "bridge_vids",
+            "slaves",
+            "bond_mode",
+            "vlan-id",
+            "vlan-raw-device",
+            "vrf",
+            "cidr",
+            "cidr6",
+            "gateway",
+            "gateway6",
+        )
+        for node in cluster["nodes"]:
+            require(re.fullmatch("[a-zA-Z0-9._-]+", node), "Nom de nœud invalide")
+            try:
+                ports = pve_call(c, f"/nodes/{node}/network")
+                c["host_networks"][node] = [
+                    {k: v[k] for k in keep if k in v}
+                    for v in sorted(ports, key=lambda item: item["iface"])
+                ]
+            except (Failure, KeyError, TypeError):
+                failures.append(node + ": réseau de l'hôte indisponible")
+    if c.get("sdn") and (not advanced or network or set(c["categories"]) & {"ip", "primary"}):
+        try:
+            zones = {z["zone"]: z["type"] for z in pve_call(c, "/cluster/sdn/zones?running=1")}
+            nets = {n["vnet"]: n for n in pve_call(c, "/cluster/sdn/vnets?running=1")}
+        except (Failure, TypeError, KeyError):
+            if not advanced:
+                raise
+            failures.append("Données SDN indisponibles, interfaces concernées à revoir")
+            return results, failures
+        if "limits" in c:
+            for name, n in sorted(nets.items()):
+                record = {
+                    "bridge": name,
+                    "zone": n["zone"],
+                    "type": zones.get(n["zone"]),
+                    "tag": n.get("tag"),
+                    "alias": n.get("alias"),
+                }
+                c["fabric"].append(record)
+                if "prefixes" in c["categories"] and re.fullmatch("[a-zA-Z0-9_-]+", name):
+                    try:
+                        record["networks"] = [
+                            {k: r[k] for k in ("cidr", "gateway") if k in r}
+                            for r in pve_call(
+                                c, "/cluster/sdn/vnets/" + name + "/subnets?running=1"
+                            )
+                        ]
+                    except Failure:
+                        failures.append("SDN: sous-réseaux indisponibles pour " + name)
         for guest in results:
             for nic in guest["nics"].values():
                 n = nets.get(nic.get("bridge"))

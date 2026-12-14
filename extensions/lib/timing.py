@@ -10,6 +10,8 @@ from common import DATA, ETC, atomic, canonical, require, secure
 def overrides(c=None, base=Path("/etc/systemd/system")):
     t = c["timers"] if c else dict(health_minutes=60, maintenance="", update="")
     every = c["sync"]["every_minutes"] if c else 5
+    if c and (ETC / "sync.approved").exists() and secure(ETC / "sync.approved").startswith("{"):
+        every = 1
     schedules = {
         "netbox-integrations-health": f"OnUnitActiveSec=\nOnBootSec=10min\nOnUnitActiveSec={t['health_minutes']}min",
         "netbox-integrations-sync": f"OnActiveSec=\nOnUnitInactiveSec=\nOnActiveSec={every}min\nOnUnitInactiveSec={every}min",

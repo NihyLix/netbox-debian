@@ -1,0 +1,133 @@
+# Démonstration isolée uniquement. Remplacer tous les ID et labels avant toute revue.
+enabled = ["vm","ip","primary","disks","vrfs","vlans","prefixes","devices","topology","cables"]
+disk_classes = ["data","rootfs","mount"]
+workers = 2
+timeout = 20
+attempts = 2
+exclude_interfaces = ["*/test*", "docker*"]
+exclude_networks = ["198.51.100.128/25"]
+diode = false
+max_age = 480
+csv = "/etc/netbox-integrations/prefixes.csv"
+
+[minutes]
+vm = 5
+ip = 5
+primary = 5
+disks = 15
+vrfs = 60
+vlans = 60
+prefixes = 60
+devices = 360
+topology = 360
+cables = 360
+conflicts = 60
+
+[[routing]]
+key = "blue"
+name = "Exemple bleu"
+rd = "64512:101"
+
+[[routing]]
+key = "red"
+name = "Exemple rouge"
+rd = "64512:102"
+
+[[vlan]]
+name = "Bleu"
+site = 1
+group = 1
+vid = 17
+
+[[vlan]]
+name = "Rouge"
+site = 2
+group = 2
+vid = 17
+
+[[vlan]]
+name = "Transit"
+site = 1
+group = 1
+vid = 28
+
+[[context]]
+bridge = "br-a"
+site = 1
+group = 1
+vrf = "blue"
+
+[[context]]
+bridge = "br-b"
+site = 2
+group = 2
+vrf = "red"
+
+[[context]]
+bridge = "br-a"
+vid = 28
+site = 1
+group = 1
+vrf = "global"
+
+[[context]]
+device = "a"
+site = 1
+group = 1
+vrf = "blue"
+
+[[context]]
+device = "b"
+site = 2
+group = 2
+vrf = "red"
+
+[[subnet]]
+prefix = "192.0.2.0/24"
+status = "container"
+vrf = "blue"
+
+[[subnet]]
+prefix = "198.51.100.0/31"
+vrf = "global"
+site = 1
+group = 1
+vid = 28
+
+[[priority]]
+prefix = "192.0.2.0/25"
+interface = "net0"
+vid = 17
+vrf = "blue"
+
+[[priority]]
+interface = "eth0"
+vrf = "red"
+
+# N'utiliser un alias de déplacement qu'après vérification du volume précédent.
+# [[storage]]
+# vmid = 821
+# alias = "store-a:vm-821-disk-0"
+# volume = "store-b:vm-821-disk-0"
+
+[[device]]
+key = "a"
+name = "switch-a"
+serial = "fixture-a"
+site = 1
+source = "napalm"
+file = "/etc/netbox-integrations/switch-a.json"
+model = 1
+role = 1
+ports = { eth1 = "1000base-t", eth2 = "1000base-t", ae0 = "lag", v1 = "virtual" }
+
+[[device]]
+key = "b"
+name = "switch-b"
+serial = "fixture-b"
+site = 2
+source = "snmpv3"
+file = "/etc/netbox-integrations/switch-b.json"
+id = 32
+bindings = { eth1 = 381 }
+ports = { eth1 = "1000base-t" }

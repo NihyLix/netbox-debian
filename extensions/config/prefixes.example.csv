@@ -1,0 +1,4 @@
+prefix,vrf,site,group,vid,role,status,description,gateway
+192.0.2.0/25,blue,1,1,17,,active,Exemple A,192.0.2.1
+2001:db8:aa::/64,blue,1,1,17,,active,Exemple IPv6,
+192.0.2.0/25,red,2,2,17,,active,Exemple B,

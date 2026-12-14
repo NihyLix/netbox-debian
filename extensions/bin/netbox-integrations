@@ -21,7 +21,7 @@ if [[ $src != "$base"/releases/* && $1 =~ ^(init|install|configure)$ && $# = 1 ]
     dirs=(lib config locks templates bin systemd)
     [[ -z $(find "${dirs[@]}" -type l -print -quit) ]] || die 'Lien inattendu dans les sources.'
     # Ne jamais copier une configuration de site ni les secrets voisins dans le code lisible.
-    files=(lib/*.py config/site.example.toml config/discovery.example.json locks/*.json locks/*-py313.txt
+    files=(lib/*.py config/site.example.toml config/inventory.example.toml config/discovery.example.json locks/*.json locks/*-py313.txt
         templates/bootstrap-clients.sh bin/netbox-integrations bin/prepare-proxmox
         systemd/*.service systemd/*.timer systemd/*.conf)
     for name in "${files[@]}"; do [[ -f $name ]] || die 'Dépôt incomplet.'; done
