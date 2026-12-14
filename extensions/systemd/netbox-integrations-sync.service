@@ -1,0 +1,11 @@
+[Unit]
+Description=Import Proxmox sous politique approuvée
+After=network-online.target netbox-managed-web.service netbox-integrations-api.service
+ConditionPathExists=/etc/netbox-integrations/sync.approved
+ConditionPathExists=/etc/netbox-integrations/active-proxbox
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/netbox-deploy extensions sync-auto
+TimeoutStartSec=30min
+UMask=0077

@@ -1,0 +1,8 @@
+[Unit]
+Description=Inventaire PVE périodique
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

@@ -93,7 +93,9 @@ def host(value):
 
 
 def load_config():
-    config = tomllib.loads(secure(ETC / "site.toml"))
+    from scope import configure
+
+    config = configure(tomllib.loads(secure(ETC / "site.toml")))
     lines = (BASE / "site.env").read_text().splitlines()
     names = [
         l.partition("=")[2].strip('"') for l in lines if l.startswith(("NETBOX_HOST=", "FQDN="))
@@ -109,11 +111,14 @@ def load_config():
     if config["proxbox"]:
         host(config["pve_host"])
         require(
-            re.fullmatch(r"[A-Za-z0-9._-]+", config["cluster_name"]) and config["operator"],
+            re.fullmatch(r"[A-Za-z0-9._-]*", config["cluster_name"]) and config["operator"],
             "Nom de cluster ou opérateur invalide",
         )
     for key in ("netbox_cluster_id", "expected_nodes", "min_free_gib", "min_ram_gib"):
-        require(type(config[key]) is int and config[key] > 0, f"{key} doit être positif")
+        require(
+            type(config[key]) is int and config[key] >= int(key.startswith("min_")),
+            f"{key} invalide",
+        )
     require(
         re.fullmatch(r"[\w.-]+@pve", config["pve_user"])
         and re.fullmatch(r"[\w.-]+", config["pve_token_name"]),
@@ -149,9 +154,27 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def request(
-    url, method="GET", data=None, headers=None, ca=None, timeout=20, form=False, public=False
+    url,
+    method="GET",
+    data=None,
+    headers=None,
+    ca=None,
+    timeout=20,
+    form=False,
+    public=False,
+    pve=None,
 ):
-    ctx = ssl.create_default_context(cafile=str(ca) if ca else None)
+    from pve_tls import context, transport_error
+
+    dest = urllib.parse.urlsplit(url)
+    if pve is not None:
+        require(
+            dest.path.startswith("/api2/json/") and method == "GET" and not public,
+            "Requête hors périmètre PVE",
+        )
+        ctx = context(pve, dest.hostname, dest.port)
+    else:
+        ctx = ssl.create_default_context(cafile=str(ca) if ca else None)
     require(urllib.parse.urlsplit(url).scheme == "https", "Transport HTTPS requis")
     h = dict(headers or {})
     body = None
@@ -179,9 +202,18 @@ def request(
             require(len(raw) <= 32 * 1024 * 1024, "Réponse trop volumineuse")
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
-        raise Failure(f"{method} {path} : HTTP {e.code}") from None
+        label = {
+            401: "authentification refusée",
+            403: "accès interdit",
+            409: "conflit",
+            429: "limitation de débit",
+            502: "passerelle",
+            503: "service indisponible ou clé inaccessible",
+            504: "délai amont",
+        }.get(e.code, "erreur HTTP")
+        raise Failure(f"{method} {path} : HTTP {e.code} ({label})") from None
     except (OSError, ValueError) as e:
-        raise Failure(f"{method} {path} : transport/TLS/JSON ({type(e).__name__})") from None
+        raise Failure(f"{method} {path} : {transport_error(e)}") from None
 
 
 def bearer(raw):
@@ -190,6 +222,9 @@ def bearer(raw):
 
 
 def address(name):
-    ips = {a[4][0] for a in socket.getaddrinfo(name, None, socket.AF_INET)}
+    try:
+        ips = {a[4][0] for a in socket.getaddrinfo(name, None, socket.AF_INET)}
+    except socket.gaierror:
+        raise Failure("Résolution DNS impossible pour " + name) from None
     require(len(ips) == 1, f"{name} doit avoir une IPv4 de gestion non ambiguë")
     return ips.pop()

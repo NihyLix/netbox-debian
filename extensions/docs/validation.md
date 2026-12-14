@@ -2,6 +2,26 @@
 
 **14 décembre 2026 — recette partielle. Aucune mise en production autorisée par ce rapport.**
 
+## Bilan de la candidate 2.0
+
+Les essais portent sur le code consolidé avec [la branche des extensions](https://github.com/NihyLix/netbox-debian/tree/dedfcf96e601e98a05046f0caa5e0611f2d3ecc8). Les observations du déploiement antérieur ont guidé les corrections. La VM de production et le cluster de l’exploitant n’ont fait l’objet d’aucune intervention.
+
+| Nature | Résultat et limites |
+| --- | --- |
+| Régression automatisée | **39 tests réussis** avec les sources Diode épinglées, le rendu Compose et Nginx local. Les scénarios incluent la sélection de l’hôte, les exclusions, les calendriers, le rejet des politiques périmées, la détection d’une modification des fichiers de sauvegarde, le refus d’élargir une politique, les collisions, la disparition puis le retour d’un VMID et la qualification simulée d’un nouveau correctif. |
+| Réel en laboratoire | Sur une copie PostgreSQL isolée, nouvelles écritures par l’ORM NetBox puis migration **4.7.6 → 4.7.7**. Comparaison exacte des empreintes de **41 lignes sur 38 tables** ciblées. Contrôle Django final sans anomalie. Un avertissement W107 reste possible à la migration, voir ci-dessous. |
+| Entrées PVE simulées, ORM et base réels | Création QEMU et LXC, arrivée d’une nouvelle VM, rejeu vide, renommage, nœud modifié dans l’état suivi, CPU et statut mis à jour. Conservation de la mémoire corrigée manuellement, d’une description et d’un champ personnalisé. Nom en conflit et VMID réutilisé isolés. Le déplacement réel d’une VM PVE et le changement de matériel NetBox via `[nodes]` restent à tester. |
+| TLS local et SDK réel | Chaîne de laboratoire volontairement sans usage de clé de CA. Erreur 92 reproduite en strict. Essai réussi en compatibilité sur la sonde, la requête GET et le contexte du SDK. Refus d’un mauvais nom, port et condensat de CA. La propriété root du PEM a été simulée. La CA réelle du site n’a pas été utilisée. |
+| Binaire Hydra 26.2.0 réel | PostgreSQL local, deux réponses HTTPS 200 sur `/health/ready`, trois clients OAuth et double exécution du bootstrap. Adaptation des chemins et de la résolution vers le laboratoire. Réponses transitoires et erreurs permanentes testées séparément par doubles. Aucun conteneur lancé. |
+| Proxbox API réel | Nouveau lanceur essayé avec TLS local et clé indépendante. Deux configurations, une destination NetBox, une PVE, aucune persistance du jeton temporaire. Sonde NetBox joignable. Les ressources et contrôles PVE étaient simulés. Aucune mesure du délai de démarrage sur le site. |
+| Analyse statique et structurelle | Bash, ShellCheck au seuil warning, Ruff sur les imports et noms, `systemd-analyze verify` sur copies des unités et surcharges avec exécutables de substitution. Contrôle de la politique de reprise ciblée par doubles sans substitution PostgreSQL. |
+| Confidentialité | Gitleaks 8.30.1 avec masquage intégral, analyse des 10 commits alors accessibles sur les branches et du contenu indexé. Aucun signalement. Revue des exemples et adresses, sans garantie d’exhaustivité. Aucun historique réécrit. |
+| À valider | Debian 13 vierge avec systemd actif, adoption des correctifs en place, reconstruction complète du venv et des images, les trois combinaisons de modules, cluster réel, minuteurs sur plusieurs cycles, découverte autorisée de bout en bout, restauration coordonnée après panne et désinstallation. |
+
+La simulation de l’API ne démontre ni l’exhaustivité des droits sur un cluster réel, ni l’efficacité de ses ACL. Les contrôles de version et l’égalité des dépendances ne garantissent pas la compatibilité fonctionnelle d’une publication future. Le suivi des VMID dépend des identifiants disponibles. Les observations réseau ne sont jamais une autorisation de modifier la topologie. La conservation des archives et quarantaines exige une surveillance de capacité. Une coupure entre deux systèmes ne constitue pas une transaction distribuée.
+
+## Base de recette réutilisée
+
 La référence analysée est le commit [f5e658a](https://github.com/NihyLix/netbox-debian/tree/f5e658a61d13249abbe627ef404a817e858ed2d2). Le README et le script complets ont été examinés. L’intégration reprend `site.env`, le lien `current`, les répertoires `releases`, la configuration et les exigences persistantes, les services natifs, le verrou commun, les marqueurs de maintenance et les horaires existants. L’activation est explicite.
 
 ## Environnement réel de la recette
@@ -10,12 +30,12 @@ Debian 13, Python 3.13.5, PostgreSQL 17.12 et Redis 8.0.2 locaux isolés. NetBox
 
 L’inventaire synthétique comprend site, équipement, deux interfaces reliées par un câble, cluster, VM existante, interface virtuelle, VRF, IP affectée, description manuelle et champ personnalisé. Aucun accès à l’inventaire de production. Aucune découverte de réseau client.
 
-## Résultats obtenus
+## Résultats antérieurs conservés pour comparaison
 
 | Essai exécuté | Résultat et portée |
 | --- | --- |
 | Syntaxe et analyse | `bash -n`, ShellCheck au seuil warning, vérification Python des imports et des noms avec Ruff. Aide accessible depuis la sous-commande Bash. |
-| Suite locale | 20 tests réussis, y compris refus d’un fichier Topology Views manquant, contrôle simulé des droits et de la valeur de la clé indépendante du backend, fusion et retrait des blocs, refus de dérive, réexécution sans redémarrage par doubles de test, matrice, contrôle de périmètre, refus d’approbation implicite, simulation de reprise et intégrité des fichiers. |
+| Suite locale | 20 tests de la suite initiale, y compris refus d’un fichier Topology Views manquant, contrôle simulé des droits et de la valeur de la clé indépendante du backend, fusion et retrait des blocs, refus de dérive, réexécution sans redémarrage par doubles de test, matrice, contrôle de périmètre, refus d’approbation implicite, simulation de reprise et intégrité des fichiers. |
 | Préparateur PVE | Interpréteur Bash et jq réels avec `pveum` et `pveversion` simulés. Le banc adapte UID, chemin du verrou et journal. Vérification du refus de divergence, des deux ACL, du mode sans agent et de la non-régénération du secret. |
 | Installation des plugins | Migrations sur NetBox 4.7.6 déjà peuplé avec Topology Views 5.0.3. Chargement effectif de Proxbox 0.0.34 et de Diode 1.19.2. Les contrôles du plugin avant migration peuvent journaliser des tables encore absentes. Le contrôle final fait foi. |
 | Mise à jour | Sur la base restaurée, six migrations 4.7.7 appliquées, contrôle des migrations restantes et des trois versions de plugins. Une cible 4.8.0 simulée a été refusée avant le gel. Le minuteur complet n’a pas été exécuté. |
@@ -55,6 +75,8 @@ export NGINX_LIVE=1
 python3 -B -m unittest discover -s extensions/tests -v
 ```
 
+Sur un poste de test isolé disposant du venv backend verrouillé et du port de boucle locale 8006 libre, exécuter `/chemin/venv-api/bin/python -B extensions/tests/recette_tls.py`. Cette recette génère ses propres certificats temporaires.
+
 Dans un environnement avec les dépendances du plugin Diode, `python -B extensions/tests/recette_grpc.py` exécute la sonde simulée sur le port local 18443.
 
 ### Base de recette jetable uniquement
@@ -75,14 +97,15 @@ Après activation des deux plugins sur cette même base de test, exécuter dans 
 "$PY" "$NB_RELEASE/netbox/manage.py" migrate --no-input
 "$PY" -B extensions/tests/recette_proxbox.py
 "$PY" -B extensions/tests/recette_django.py
+"$PY" -B extensions/tests/recette_sync.py
 ```
 
 ## Conditions restantes avant production
 
-1. Restaurer un clone anonymisé de la VM, vérifier les versions, les sorties sur le réseau et les ACL existantes. Conserver un jeu hors VM. Maintenir la pause des mises à jour.
+1. Installer le socle sur une VM Debian 13 vierge, réexécuter et comparer les fichiers et services. Restaurer séparément un clone anonymisé de la VM, vérifier les versions, les sorties sur le réseau et les ACL existantes. Conserver un jeu hors VM. Maintenir la pause des mises à jour.
 2. Tester Discovery seul, Proxbox seul et les deux ensemble, puis deux installations identiques. Comparer les liens, fichiers, versions, certificats, droits et journaux. Tester un redémarrage complet.
 3. Interrompre volontairement une opération sur le clone après sauvegarde. Vérifier `recover`, les versions remises en place, le filtrage, les archives et les témoins métier.
 4. Tester le jeton PVE réel de lecture sur le cluster de recette, les trois nœuds, le quorum et les rôles effectifs. Vérifier le refus d’une empreinte invalide, puis la validation explicite par l’administrateur et la lecture via le backend.
 5. Contrôler la communication Docker, l’introspection OAuth, la lecture gRPC et le retour du réconciliateur depuis son espace réseau. Autoriser une cible de recette connue, lancer explicitement chaque mode, observer un écart horodaté, arrêter Orb et confirmer l’absence d’application dans NetBox.
-6. Importer un échantillon de VM et LXC de test après revue du plan. Contrôler les affectations IP, VRF et MAC, les champs manuels, les câbles et la topologie. Rejouer sans doublon.
+6. Importer un échantillon de VM et LXC de test après revue du plan. Contrôler les affectations IP, VRF et MAC, les champs manuels, les câbles et la topologie. Rejouer sans doublon. Valider ensuite le minuteur, l’arrivée d’une VM, la modification humaine d’un champ, la migration, la disparition et le retour d’un VMID.
 7. Forcer l’échec d’une mise à jour dans la copie et vérifier le retour automatique de l’ensemble. Tester séparément `rollback` puis `uninstall`, la rétention, les alertes et la reprise des minuteurs. Ne lever la pause du site qu’après ces vérifications.

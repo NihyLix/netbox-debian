@@ -272,7 +272,11 @@ class Controls(unittest.TestCase):
 
     def test_identical_install_avoids_restart(self):
         (self.base / "installed.json").write_text("{}")
+        for marker in ("targets.approved.json", "fast.approved", "pve-token.sha256"):
+            (self.base / marker).touch()
         with (
+            patch.object(m, "user"),
+            patch.object(m, "digest", return_value="{}"),
             patch.object(m, "ETC", self.base),
             patch.object(m, "check", return_value=("4.7.6", set())),
             patch.object(m, "same_install"),
@@ -280,15 +284,23 @@ class Controls(unittest.TestCase):
             patch.object(m, "installed_services", return_value=["unit"]),
             patch.object(m, "active", return_value=True),
             patch.object(m, "local_health"),
-            patch.object(ep, "health"),
+            patch.object(ep, "health") as health,
             patch.object(m, "cold_backup") as backup,
             patch.object(m, "ctl") as ctl,
             patch.object(ep, "provision") as provision,
         ):
             self.assertEqual(m.install(self.c), 0)
+            if self.c["proxbox"]:
+                health.side_effect = co.Failure("HTTP 503")
+                with self.assertRaises(co.Failure):
+                    m.install(self.c)
             backup.assert_not_called()
             ctl.assert_not_called()
             provision.assert_not_called()
+            health.side_effect = [ep.MissingRegistration("absent"), None]
+            provision.return_value = True
+            self.assertEqual(m.install(self.c), 0)
+            provision.assert_called_once_with(self.c, {})
 
     def test_incompatible_before_freeze(self):
         with (

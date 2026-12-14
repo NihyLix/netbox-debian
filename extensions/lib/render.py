@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import scope as limits
 from common import BASE, DATA, ETC, ROOT, atomic, canonical, host, require, secure
 
 STACK = DATA / "stack"
@@ -20,12 +21,31 @@ API = 18800
 
 def policies(c):
     p = c["discovery"]
+    require(
+        not set(p)
+        - {
+            "allowed",
+            "exclude",
+            "ip",
+            "snmp",
+            "ssh",
+            "ip_minutes",
+            "snmp_minutes",
+            "ssh_minutes",
+            "credentials_file",
+            "known_hosts_file",
+            "ssh_driver",
+        },
+        "Option discovery inconnue",
+    )
+    periodic = {bool(limits.schedule(p, k)) for k in ("ip", "snmp", "ssh") if p[k]}
+    require(len(periodic) <= 1, "Ne pas mélanger politiques périodiques et ponctuelles")
     allowed = [ipaddress.IPv4Network(v) for v in p["allowed"]]
     result = {}
     backends = {}
     count = 0
     for mode in ("ip", "snmp", "ssh"):
-        targets = p[mode]
+        targets = limits.targets(p, mode)
         if not targets:
             continue
         for target in targets:
@@ -72,7 +92,7 @@ def policies(c):
                 for v in targets
             ]
         backends[backend] = {}
-        result[backend] = {"inventaire": {"scope": scope, "config": {}}}
+        result[backend] = {"inventaire": {"scope": scope, "config": limits.schedule(p, mode)}}
     backends["common"] = {
         "diode": {
             "target": f"grpcs://diode-edge:{EDGE}/diode",
@@ -339,7 +359,7 @@ def render(c, s):
             "image": images["bootstrap"],
             "entrypoint": ["/bin/sh", "/clients/bootstrap-clients.sh"],
             "command": [],
-            "restart": "on-failure:10",
+            "restart": "no",
             "volumes": ["./oauth2:/clients:ro", "./ca.pem:/trust.pem:ro"],
             "environment": [],
         }
@@ -350,7 +370,11 @@ def render(c, s):
     hydro["command"] = "serve all"
     hydro["user"] = "65534:65534"
     hydro["volumes"] = ["./hydra:/tls:ro"]
-    hydro["environment"] += ["SERVE_TLS_CERT_PATH=/tls/tls.crt", "SERVE_TLS_KEY_PATH=/tls/tls.key"]
+    hydro["environment"] += [
+        "SERVE_TLS_ENABLED=true",
+        "SERVE_TLS_CERT_PATH=/tls/tls.crt",
+        "SERVE_TLS_KEY_PATH=/tls/tls.key",
+    ]
     for key in ("diode-auth", "diode-reconciler"):
         sv[key].setdefault("volumes", []).append("./ca.pem:/trust.pem:ro")
         sv[key]["environment"] += ["SSL_CERT_FILE=/trust.pem"]

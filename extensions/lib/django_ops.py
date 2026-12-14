@@ -320,10 +320,20 @@ def run(cmd, p):
             ok, _, _ = func(model.objects.get(pk=pk), **opts)
             require(ok, f"Publication contrôlée du modèle {model.__name__} refusée")
         return {"registered": True}
+    if cmd == "cluster":
+        from virtualization.models import Cluster
+
+        q = (
+            Cluster.objects.filter(pk=p["id"])
+            if p["id"]
+            else Cluster.objects.filter(name__iexact=p["name"])
+        )
+        require(q.count() == 1, "Cluster NetBox absent ou ambigu, renseigner netbox_cluster_id")
+        return {"id": q.get().pk}
     if cmd == "inventory":
         from inventory import reconcile
 
-        if not p.get("approve"):
+        if not p.get("approve") and not p.get("automatic"):
             return reconcile(p)
         from django.test import RequestFactory
         from netbox.context import current_request

@@ -8,21 +8,49 @@ operator = "admin"
 proxbox = true
 discovery_enabled = true
 trust_file = "/etc/ssl/certs/ca-certificates.crt"
-cluster_name = "pve-production"  # Nom réel renvoyé par /cluster/status
-netbox_cluster_id = 1             # Cluster NetBox existant, vérifié par ID
-expected_nodes = 3
+cluster_name = ""  # Nom réel renvoyé par /cluster/status
+netbox_cluster_id = 0             # 0 = recherche univoque, puis approbation du plan
+expected_nodes = 0
+sdn = false
+adaptive_patches = true
+pve_tls = "strict"
+pve_ca_file = "/etc/netbox-integrations/pve-ca.pem"
+pve_ca_sha256 = ""
 bridge_subnet = "172.30.96.0/27" # Réseau Docker dédié, sans chevauchement
 min_free_gib = 12
 min_ram_gib = 6
 # Adresses exactes / réseaux de gestion autorisés pour la découverte.
 [discovery]
 allowed = []
+exclude = []
+ip_minutes = 0
+snmp_minutes = 0
+ssh_minutes = 0
 ip = []
 snmp = []
 ssh = []
 ssh_driver = "ios"
 known_hosts_file = "/etc/netbox-integrations/known_hosts"
 credentials_file = "/etc/netbox-integrations/discovery.json"
+[sync]
+enabled = false
+# mode = "all"  # automatique par défaut si enabled. Sinon manual.
+every_minutes = 5
+ids = []
+ranges = []
+exclude_ids = []
+exclude_ranges = []
+exclude_tags = []
+
+[timers]
+health_minutes = 60
+maintenance = "*-*-* 01:45:00 Europe/Paris"
+update = "Sun *-*-* 03:15:00 Europe/Paris"
+renew_days = 0
+
+[nodes]
+# "node-a" = 121  # ID de l’équipement NetBox du cluster
+
 # Chaque clé est un VMID Proxmox. Une VM existante doit être identifiée par ID.
 # 0 autorise une création après recherche de collisions. Rien n'est importé par défaut.
 [guests]

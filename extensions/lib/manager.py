@@ -21,7 +21,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import components
 import endpoints as ep
+import pve_tls
+import timing
+import versions as release_info
 from common import (
     BASE,
     CURRENT,
@@ -67,7 +71,12 @@ RELEASES = CURRENT.parent / "releases"
 def log(message):
     if not os.environ.get("INVOCATION_ID"):
         syslog.syslog(syslog.LOG_INFO, message)
-    print(datetime.now().astimezone().isoformat(timespec="seconds"), message, flush=True)
+    print(
+        datetime.now().astimezone().isoformat(timespec="seconds"),
+        message,
+        flush=True,
+        file=sys.stderr,
+    )
 
 
 def execute(*args, stdin=None, stdout=None, cwd=None, timeout=3600, ok=(0,), env=None):
@@ -135,7 +144,6 @@ def init():
         for k, label in [
             ("operator", "Utilisateur NetBox habilité"),
             ("pve_host", "DNS ou IPv4 PVE"),
-            ("cluster_name", "Nom de cluster PVE"),
             ("pve_user", "Compte PVE [netbox-inventory@pve]"),
             ("pve_token_name", "Nom du jeton [inventory]"),
         ]:
@@ -144,10 +152,11 @@ def init():
                 data = re.sub(
                     "^" + k + " = .*", lambda _: k + " = " + json.dumps(v), data, flags=re.M
                 )
-        cid = int(input("ID du cluster existant dans NetBox : "))
-        require(cid > 0, "ID requis")
-        data = data.replace("netbox_cluster_id = 1 ", f"netbox_cluster_id = {cid} ")
-        secret = getpass.getpass("Secret du jeton PVE : ").strip()
+        secret = (
+            secure(ETC / "pve.secret")
+            if (ETC / "pve.secret").exists()
+            else getpass.getpass("Secret du jeton PVE : ").strip()
+        )
         require(bool(secret), "Secret vide")
         atomic(ETC / "pve.secret", secret)
     atomic(ETC / "site.toml", data)
@@ -218,7 +227,10 @@ def desired_config(c, uninstall=False):
                 + "==".join(MATRIX["plugins"]["netbox_topology_views"])
                 + "\n"
             )
-        return [strip_block(conf), original]
+        clean = strip_block(conf)
+        if "netbox_topology_views" not in clean and "netbox_topology_views" in conf:
+            clean += '\nPLUGINS = list(dict.fromkeys([*globals().get("PLUGINS", []), "netbox_topology_views"]))\n'
+        return [clean, original]
     extra = selected(c)
     declared = strip_block(old)
     missing = []
@@ -240,7 +252,15 @@ def desired_config(c, uninstall=False):
         )
         if not existing:
             missing.append(package + "==" + version)
-    body = 'PLUGINS = list(dict.fromkeys([*globals().get("PLUGINS", []), *' + repr(extra) + "]))\n"
+    body = (
+        'PLUGINS = list(dict.fromkeys([*globals().get("PLUGINS", []), *'
+        + repr(
+            extra
+            if "netbox_topology_views" in strip_block(conf)
+            else ["netbox_topology_views", *extra]
+        )
+        + "]))\n"
+    )
     if c["proxbox"]:
         body += 'PLUGINS_CONFIG = dict(globals().get("PLUGINS_CONFIG", {}))\nPLUGINS_CONFIG["netbox_proxbox"] = {**PLUGINS_CONFIG.get("netbox_proxbox", {}), "automatic_background_tasks": False, "sync_node_interfaces": False}\n'
     if c["discovery_enabled"]:
@@ -272,7 +292,9 @@ def inspect_plugins(c, expected=(), rel=CURRENT):
             os.environ.pop("NB_RELEASE", None)
         else:
             os.environ["NB_RELEASE"] = previous
-    required = {"netbox_topology_views", *expected, *result["enabled"]}
+    required = {*expected, *result["enabled"]}
+    if expected:
+        required.add("netbox_topology_views")
     require(required <= set(result["loaded"]), "Plugin déclaré absent du registre Django")
     require(
         result["version"] == read_version(rel), "Version Django différente de .deployed-version"
@@ -284,6 +306,16 @@ def inspect_plugins(c, expected=(), rel=CURRENT):
     return set(result["enabled"])
 
 
+def check_stack():
+    pg = int(pg_admin("SHOW server_version_num"))
+    redis = execute("redis-cli", "-h", "127.0.0.1", "INFO", "server").decode()
+    rv = re.search(r"^redis_version:([0-9.]+)", redis, re.M)
+    require(
+        pg >= 150000 and rv and int(rv[1].split(".")[0]) >= 6, "PostgreSQL 15+ et Redis 6+ requis"
+    )
+    return {"postgresql": pg, "redis": rv[1], "python": sys.version.split()[0]}
+
+
 def check(c, remove=False, online=True):
     require(
         'VERSION_ID="13"' in Path("/etc/os-release").read_text()
@@ -291,6 +323,8 @@ def check(c, remove=False, online=True):
         and sys.version_info[:2] == (3, 13),
         "Debian 13, systemd et Python 3.13 requis",
     )
+    for calendar in ("maintenance", "update"):
+        execute("systemd-analyze", "calendar", c["timers"][calendar])
     for tool in (
         "psql",
         "pg_dump",
@@ -333,6 +367,7 @@ def check(c, remove=False, online=True):
         execute("redis-cli", "-h", "127.0.0.1", "ping").strip() == b"PONG", "Redis inaccessible"
     )
     space(c)
+    check_stack()
     version = read_version()
     existing = inspect_plugins(c)
     require(
@@ -357,7 +392,7 @@ def check(c, remove=False, online=True):
         ep.worker("operator", {"operator": c["operator"]})
         require(secure(c["pve_secret_file"]), "Jeton Proxmox absent")
         address(c["pve_host"])
-        tls_test(c["pve_host"], 8006, c["trust_file"])
+        tls_test(c["pve_host"], 8006, c["trust_file"], pve=c)
     if c["discovery_enabled"]:
         from render import policies
 
@@ -399,16 +434,25 @@ def check(c, remove=False, online=True):
     return version, existing
 
 
-def tls_test(hostname, port, ca, days=14):
-    ctx = ssl.create_default_context(cafile=str(ca))
-    with (
-        socket.create_connection((hostname, port), 8) as stream,
-        ctx.wrap_socket(stream, server_hostname=hostname) as tls,
-    ):
-        require(
-            ssl.cert_time_to_seconds(tls.getpeercert()["notAfter"]) > time.time() + days * 86400,
-            f"Expiration TLS sous {days} jours pour {hostname}",
+def tls_test(hostname, port, ca, days=14, pve=None):
+    try:
+        ctx = (
+            pve_tls.context(pve, hostname, port)
+            if pve
+            else ssl.create_default_context(cafile=str(ca))
         )
+        peer = pve_tls.negotiate(hostname, port, ctx)
+        remaining = int((ssl.cert_time_to_seconds(peer["notAfter"]) - time.time()) // 86400)
+        if pve and pve.get("pve_tls") == "legacy-ca":
+            log(
+                "PVE : compatibilité X.509 92 utilisée"
+                if not ctx.verify_flags & ssl.VERIFY_X509_STRICT
+                else "PVE : exception désormais inutile, repasser à strict après vérification"
+            )
+        require(remaining >= days, f"Expiration TLS sous {days} jours pour {hostname}")
+        return remaining
+    except OSError as err:
+        raise Failure(pve_tls.transport_error(err)) from None
 
 
 def wait_for(name, fn, deadline=180):
@@ -463,6 +507,8 @@ def content_id(c, v):
     paths.extend(p for p in (ETC / "certificates").rglob("*") if p.is_file())
     if c["proxbox"]:
         paths.append(Path(c["pve_secret_file"]))
+        if c.get("pve_tls") == "legacy-ca":
+            paths.append(Path(c["pve_ca_file"]))
     if c["discovery_enabled"]:
         d = c["discovery"]
         if d["ssh"] or d["snmp"]:
@@ -473,7 +519,22 @@ def content_id(c, v):
     return digest(
         [
             v,
-            {k: value for k, value in c.items() if k not in ("guests", "vrfs")},
+            {
+                k: value
+                for k, value in c.items()
+                if k
+                not in (
+                    "guests",
+                    "vrfs",
+                    "nodes",
+                    "sync",
+                    "timers",
+                    "sdn",
+                    "cluster_name",
+                    "netbox_cluster_id",
+                    "expected_nodes",
+                )
+            },
             desired_config(c),
             [
                 (str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p), digest_file(p))
@@ -590,13 +651,28 @@ def env_build(path, lock, local=None):
     user("netbox", *pip, "check")
     execute("chown", "-hR", "root:root", path)
     execute("chmod", "-R", "a+rX,go-w", path)
+    verify_pins(path, lock)
+
+
+def verify_pins(path, lock):
     pins = {
         k.lower().replace("_", "-"): v
         for k, v in re.findall(r"^([a-zA-Z0-9._-]+)==([^\\\s]+)", lock.read_text(), re.M)
     }
     actual = {
         x["name"].lower().replace("_", "-"): x["version"]
-        for x in json.loads(user("netbox", *pip, "list", "--format", "json"))
+        for x in json.loads(
+            user(
+                "netbox",
+                path / "bin/python",
+                "-m",
+                "pip",
+                "list",
+                "--disable-pip-version-check",
+                "--format",
+                "json",
+            )
+        )
     }
     require(
         all(actual.get(k) == v for k, v in pins.items()),
@@ -610,6 +686,27 @@ def check_static(rel):
         path = static / relative
         require(path.is_file() and path.stat().st_size, f"Fichier statique manquant : {relative}")
         user("www-data", "/usr/bin/test", "-r", path)
+
+
+def core_lock(version):
+    return ROOT / ("locks/netbox-" + MATRIX["netbox"][version].get("lock", version) + "-py313.txt")
+
+
+def filtered_lock(c, v, remove):
+    # Le verrou couvre les deux couples. Écarter les distributions des plugins non sélectionnés.
+    skip = {
+        MATRIX["plugins"][k][0]
+        for k in ("netbox_proxbox", "netbox_diode_plugin")
+        if remove or k not in selected(c)
+    }
+    keep = True
+    lines = []
+    for line in core_lock(v).read_text().splitlines(True):
+        if line and line[0].isalnum():
+            keep = line.split("==")[0] not in skip
+        if keep:
+            lines.append(line)
+    return "".join(lines)
 
 
 def prepare(c, v, existing, remove=False):
@@ -679,20 +776,7 @@ def prepare(c, v, existing, remove=False):
         flags=re.M,
     )
     atomic(candidate / "core-constraints.txt", constraints, 0o644)
-    # Le verrou couvre les deux couples. Écarter les distributions des plugins non sélectionnés.
-    skip = {
-        MATRIX["plugins"][k][0]
-        for k in ("netbox_proxbox", "netbox_diode_plugin")
-        if remove or k not in selected(c)
-    }
-    keep = True
-    lines = []
-    for line in (ROOT / f"locks/netbox-{v}-py313.txt").read_text().splitlines(True):
-        if line and line[0].isalnum():
-            keep = line.split("==")[0] not in skip
-        if keep:
-            lines.append(line)
-    atomic(candidate / "integrations.lock", "".join(lines), 0o644)
+    atomic(candidate / "integrations.lock", filtered_lock(c, v, remove), 0o644)
     env_build(
         candidate / "venv", candidate / "integrations.lock", candidate / "local_requirements.txt"
     )
@@ -807,6 +891,7 @@ def backup_paths():
         DB / "reports",
         DB / "scripts",
         *[dst for dst, _ in units()],
+        *timing.overrides(base=UNITS),
     ]
 
 
@@ -884,44 +969,47 @@ def verify_backup(folder):
     return info
 
 
-def restore(folder):
+def restore(folder, sql=True):
     info = verify_backup(folder)
     log("Restauration isolée de " + folder.name)
     if not GATE.exists():
         atomic(GATE, "netbox-integrations " + str(folder) + "\n", 0o644)
-    atomic(TX, canonical({"state": "restoring", "backup": str(folder)}))
+    atomic(TX, canonical({"state": "restoring" if sql else "files", "backup": str(folder)}))
     PERMIT.unlink(missing_ok=True)
     stop_apps()
     suffix = os.urandom(6).hex()
     new = "nb_restore_" + suffix
     failed = "nb_failed_" + suffix
-    user("postgres", "createdb", "-O", "netbox", new)
-    with (folder / "netbox.dump").open("rb") as f:
-        subprocess.run(
-            ["runuser", "-u", "postgres", "--", "pg_restore", "--exit-on-error", "-d", new],
-            stdin=f,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-    pg_admin(f"REVOKE CONNECT ON DATABASE {new} FROM PUBLIC")
-    require(
-        int(
-            user(
-                "postgres",
-                "psql",
-                "-XAt",
-                "-d",
-                new,
-                "-c",
-                "SELECT count(*) FROM django_migrations",
+    if sql:
+        user("postgres", "createdb", "-O", "netbox", new)
+        with (folder / "netbox.dump").open("rb") as f:
+            subprocess.run(
+                ["runuser", "-u", "postgres", "--", "pg_restore", "--exit-on-error", "-d", new],
+                stdin=f,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
             )
+        pg_admin(f"REVOKE CONNECT ON DATABASE {new} FROM PUBLIC")
+        require(
+            int(
+                user(
+                    "postgres",
+                    "psql",
+                    "-XAt",
+                    "-d",
+                    new,
+                    "-c",
+                    "SELECT count(*) FROM django_migrations",
+                )
+            )
+            > 0,
+            "Base restaurée incomplète",
         )
-        > 0,
-        "Base restaurée incomplète",
-    )
     if (ETC / "active-discovery").exists() and (STACK / "compose.json").is_file():
         execute(*COMPOSE, "--profile", "discovery", "down")
+    if (UNITS / (PREFIX + "sync.timer")).exists():
+        ctl("disable", "--now", PREFIX + "sync.timer")
     if (UNITS / (PREFIX + "health.timer")).is_file():
         ctl("disable", "--now", PREFIX + "health.timer", *installed_services())
     # Les fichiers originaux sont conservés à côté pour permettre un examen ultérieur.
@@ -929,10 +1017,11 @@ def restore(folder):
         if p.exists() or p.is_symlink():
             p.rename(p.with_name(p.name + ".failed-" + suffix))
     execute("tar", "-C", "/", "--numeric-owner", "-xzf", folder / "files.tgz")
-    pg_admin(
-        f"BEGIN; ALTER DATABASE netbox RENAME TO {failed}; ALTER DATABASE {new} RENAME TO netbox; COMMIT"
-    )
-    log("Ancienne base mise en quarantaine " + failed)
+    if sql:
+        pg_admin(
+            f"BEGIN; ALTER DATABASE netbox RENAME TO {failed}; ALTER DATABASE {new} RENAME TO netbox; COMMIT"
+        )
+        log("Ancienne base mise en quarantaine " + failed)
     write_link(CURRENT, info["current"])
     if info.get("code"):
         write_link(APP / "current", info["code"])
@@ -946,6 +1035,7 @@ def restore(folder):
     if info["enabled"]:
         ctl("enable", PREFIX + "health.timer", *installed_services())
     c = load_config()
+    release_info.restore_locks(MATRIX["netbox"])
     if info["enabled"]:
         previous = json.loads(secure(ETC / "installed.json"))["modules"]
         c["proxbox"] = "netbox_proxbox" in previous
@@ -955,6 +1045,8 @@ def restore(folder):
     if info["enabled"]:
         wait_for("restauration", lambda: local_health(c) is None, 240)
         ctl("start", PREFIX + "health.timer")
+        if (ETC / "sync.approved").exists():
+            ctl("enable", "--now", PREFIX + "sync.timer")
     close_gate()
 
 
@@ -964,11 +1056,15 @@ def recover():
         not GATE.exists() or GATE.read_text().startswith("netbox-integrations "),
         "Marqueur natif indépendant, reprise manuelle obligatoire",
     )
-    if record["state"] == "committed":
+    if record["state"] == "components":
+        components.rollback(sys.modules[__name__], record)
+    elif record["state"] == "committed":
         close_gate()
     elif record["state"] == "freezing":
         resume(load_config())
         close_gate()
+    elif record["state"] == "files":
+        restore(Path(record["backup"]), sql=False)
     else:
         restore(Path(record["backup"]))
 
@@ -1076,6 +1172,13 @@ def local_health(c):
     require(active(PREFIX + "gateway"), "Passerelle inactive")
     if c["proxbox"]:
         backend_key_check()
+        user(
+            "proxbox-inventory",
+            APP / "api/bin/python",
+            "-EsB",
+            ROOT / "lib/backend.py",
+            "--verify-sdk",
+        )
         wait_for(
             "Proxbox HTTPS",
             lambda: request(ep.API + "/health", ca=ep.TRUST).get("status") == "ready",
@@ -1150,7 +1253,7 @@ def health(c):
     )
     if c["proxbox"]:
         require((ETC / "targets.approved.json").exists(), "Approbation administrateur attendue")
-        tls_test(c["pve_host"], 8006, c["trust_file"])
+        tls_test(c["pve_host"], 8006, c["trust_file"], pve=c)
         result = ep.health(c, json.loads(secure(ETC / "secrets.json")))
         log("Proxbox / " + canonical(result))
     if c["discovery_enabled"]:
@@ -1168,7 +1271,7 @@ def health(c):
     log("Sondes applicatives réussies")
 
 
-def check_updates(c):
+def check_updates(c, save=False):
     report = {}
     for pkg, version in [*MATRIX["plugins"].values(), *MATRIX["backend"].items()]:
         published = request("https://pypi.org/pypi/" + pkg + "/json", timeout=30, public=True)[
@@ -1177,6 +1280,7 @@ def check_updates(c):
         report[pkg] = [version, published]
     for key, repo, tag in [
         ("netbox", "netbox-community/netbox", "v" + read_version()),
+        ("hydra", "ory/hydra", "v26.2.0"),
         ("orb", "netboxlabs/orb-agent", "v2.18.0"),
         ("diode", "netboxlabs/diode", "diode-ingester/v2.4.2"),
     ]:
@@ -1190,10 +1294,25 @@ def check_updates(c):
             if re.fullmatch(re.escape(prefix) + r"\d+\.\d+\.\d+", v["name"])
         ]
         require(versions, "Aucune version stable identifiable pour " + key)
+        if key == "netbox" and c.get("adaptive_patches", True):
+            patches = [
+                t[1:]
+                for t in versions
+                if t.startswith("v" + read_version().rsplit(".", 1)[0] + ".")
+            ]
+            if patches:
+                best = max(patches, key=lambda t: tuple(map(int, t.split("."))))
+                if not release_info.qualify(MATRIX["netbox"], best, read_version(), save):
+                    log(f"NetBox {best} nécessite un autre verrou, version conservée")
         report[key] = [
             tag,
             max(versions, key=lambda t: tuple(map(int, t[len(prefix) :].split(".")))),
         ]
+    for key, values in release_info.packages().items():
+        if values.get("installed", "(none)") != "(none)":
+            report[key] = [values["installed"], values.get("candidate", "inconnue")]
+    if save and DATA.is_dir():
+        atomic(DATA / "versions.json", canonical({"time": int(time.time()), "versions": report}))
     for key, (pin, published) in report.items():
         log(f"{key} — référence {pin}, publiée {published}")
     return report
@@ -1274,9 +1393,22 @@ def install(c, version=None, remove=False):
     if installed.exists() and not remove and current == v:
         try:
             same_install(c)
+            if c["proxbox"]:
+                user(
+                    "netbox",
+                    APP / "api/bin/python",
+                    "-EsB",
+                    ROOT / "lib/backend.py",
+                    "--verify-sdk",
+                )
             converged = True
         except (Failure, FileNotFoundError):
-            log("Dérive détectée, préparation d’une nouvelle version")
+            previous = json.loads(secure(installed))
+            now = components.parts(sys.modules[__name__], c, v)
+            changes = components.plan(sys.modules[__name__], c, previous, now)
+            if changes is not None:
+                return components.reconcile(sys.modules[__name__], c, previous, now, changes)
+            log("Modification du cœur ou des modules, préparation d’une version isolée")
     if converged:
         log("Configuration et versions identiques. Vérification des services.")
         for unit in installed_services():
@@ -1285,13 +1417,27 @@ def install(c, version=None, remove=False):
         local_health(c)
         if c["proxbox"]:
             s = json.loads(secure(ETC / "secrets.json"))
-            try:
-                ep.health(c, s)
-            except (Failure, FileNotFoundError):
+            # Ne jamais rejouer le provisionnement administrateur en réponse à
+            # une simple panne de communication. Une revue inachevée est distincte.
+            if not all(
+                (ETC / f).is_file()
+                for f in ("targets.approved.json", "fast.approved", "pve-token.sha256")
+            ) or (
+                json.loads(secure(ETC / "targets.review.json"))
+                != json.loads(secure(ETC / "targets.approved.json"))
+                or secure(ETC / "pve-token.sha256") != digest(secure(c["pve_secret_file"]))
+                or (ETC / "pending-approval").exists()
+            ):
                 if not ep.provision(c, s):
                     log("Fichier d’approbation absent ou divergent. Consulter targets.review.json.")
                     return 3
-                health(c)
+            try:
+                ep.health(c, s)
+            except ep.MissingRegistration:
+                log("Destination approuvée manquante, republication contrôlée")
+                if not ep.provision(c, s):
+                    return 3
+                ep.health(c, s)
         return 0
     if installed.exists() and not remove:
         ensure_idle()
@@ -1302,11 +1448,44 @@ def install(c, version=None, remove=False):
         if c["discovery_enabled"]:
             install_docker()
             for image in json.loads((ROOT / "locks/images.json").read_text()).values():
-                execute("docker", "pull", image)
+                if subprocess.run(
+                    ["docker", "image", "inspect", image], capture_output=True, timeout=60
+                ).returncode:
+                    execute("docker", "pull", image)
         if c["proxbox"]:
-            api_dir = APP / ("venv-" + os.urandom(5).hex())
-            log("Préparation du venv indépendant Proxbox")
-            env_build(api_dir, ROOT / "locks/backend-py313.txt")
+            lock = ROOT / "locks/backend-py313.txt"
+            reuse = (
+                installed.exists()
+                and (APP / "api").is_symlink()
+                and json.loads(secure(installed)).get("parts", {}).get("venv") == digest_file(lock)
+            )
+            if reuse:
+                api_dir = (APP / "api").resolve()
+                try:
+                    verify_pins(api_dir, lock)
+                    user("netbox", api_dir / "bin/python", "-m", "pip", "check")
+                    user(
+                        "netbox",
+                        api_dir / "bin/python",
+                        "-EsB",
+                        ROOT / "lib/backend.py",
+                        "--verify-sdk",
+                    )
+                except (Failure, OSError):
+                    reuse = False
+            if reuse:
+                log("Venv Proxbox vérifié et conservé")
+            else:
+                api_dir = APP / ("venv-" + os.urandom(5).hex())
+                log("Préparation du venv indépendant Proxbox")
+                env_build(api_dir, lock)
+                user(
+                    "netbox",
+                    api_dir / "bin/python",
+                    "-EsB",
+                    ROOT / "lib/backend.py",
+                    "--verify-sdk",
+                )
     # À la mise à jour, les secrets et la configuration existent déjà. Tester le
     # candidat complet avant la moindre interruption de la version courante.
     candidate = None
@@ -1314,6 +1493,7 @@ def install(c, version=None, remove=False):
         candidate = prepare(c, v, old_plugins, remove)
         require(web(c), "Le site actif ne répond plus, bascule annulée")
     backup = cold_backup(c)
+    atomic(TX, canonical({"state": "files", "backup": str(backup)}))
     before = ep.worker("snapshot")
     if not remove:
         log("Configuration des droits, des identités et des certificats")
@@ -1327,6 +1507,7 @@ def install(c, version=None, remove=False):
     if candidate is None:
         candidate = prepare(c, v, old_plugins, remove)
     if remove:
+        atomic(TX, canonical({"state": "frozen", "backup": str(backup)}))
         if c["proxbox"]:
             ep.worker("disable")
         ctl("disable", "--now", PREFIX + "health.timer", *installed_services())
@@ -1348,10 +1529,12 @@ def install(c, version=None, remove=False):
         atomic(BASE / f, src.read_bytes(), 0o640, grp.getgrnam("netbox").gr_gid)
     write_link(candidate / "netbox/netbox/configuration.py", BASE / "configuration.py")
     if remove:
+        timing.apply(sys.modules[__name__], c, True)
         set_units(c, True)
         for f in ("integrations-trust.pem", "integrations-diode.json"):
             (BASE / f).unlink(missing_ok=True)
     if not remove:
+        atomic(TX, canonical({"state": "frozen", "backup": str(backup)}))
         manage(candidate, "migrate", "--no-input")
         if current != v:
             manage(candidate, "rebuild_config_context_cache")
@@ -1384,6 +1567,7 @@ def install(c, version=None, remove=False):
         canonical(
             {
                 "signature": content_id(c, v),
+                "parts": components.parts(sys.modules[__name__], c, v),
                 "version": v,
                 "backup": backup.name,
                 "modules": selected(c),
@@ -1431,6 +1615,9 @@ def backup_now(c):
 
 
 def maintenance(c):
+    running = orb_running()
+    if running:
+        discovery(c, "discovery-stop")
     folder = backup_now(c)
     atomic(folder / "automatic", "1")
     # Ne purger que les sauvegardes périodiques créées par notre propre timer.
@@ -1440,8 +1627,41 @@ def maintenance(c):
             verify_backup(item)
             shutil.rmtree(item)
             log("Expiration de la sauvegarde automatique " + item.name)
+    if c["timers"]["renew_days"]:
+        renew = []
+        for name in ("api", "gateway", "edge", "hydra"):
+            d = ETC / "tls" / name
+            if (d / "csr").is_file() and not (
+                ETC / "certificates" / name / "fullchain.pem"
+            ).exists():
+                execute(
+                    "openssl",
+                    "verify",
+                    "-no_check_time",
+                    "-CAfile",
+                    ETC / "tls/ca/cert",
+                    d / "cert",
+                )
+                if subprocess.run(
+                    [
+                        "openssl",
+                        "x509",
+                        "-in",
+                        d / "cert",
+                        "-noout",
+                        "-checkend",
+                        str(c["timers"]["renew_days"] * 86400),
+                    ],
+                    capture_output=True,
+                ).returncode:
+                    renew.append(name)
+        if renew:
+            prev = json.loads(secure(ETC / "installed.json"))
+            components.reconcile(sys.modules[__name__], c, prev, prev["parts"], {"tls"}, renew)
     wait_for("services après sauvegarde", lambda: local_health(c) is None, 240)
     health(c)
+    if running and any(c["discovery"].get(k + "_minutes") for k in ("ip", "snmp", "ssh")):
+        discovery(c, "discovery-start")
 
 
 def discovery(c, action):
@@ -1493,6 +1713,7 @@ def show_status():
         "netbox-managed-update.timer",
         "netbox-managed-maintenance.timer",
         PREFIX + "health.timer",
+        PREFIX + "sync.timer",
     ]:
         log(name + " " + ("actif" if active(name) else "inactif"))
     log("Transaction en attente" if TX.exists() else "Aucune transaction en attente")
@@ -1531,7 +1752,7 @@ def diagnostic(c):
     test("Dépendances", lambda: user("netbox", CURRENT / "venv/bin/python", "-m", "pip", "check"))
     if c["proxbox"]:
         test("Clé indépendante du backend", backend_key_check)
-        test("TLS PVE", lambda: tls_test(c["pve_host"], 8006, c["trust_file"]))
+        test("TLS PVE", lambda: tls_test(c["pve_host"], 8006, c["trust_file"], pve=c))
         test("API et approbations", lambda: ep.health(c, json.loads(secure(ETC / "secrets.json"))))
     if c["discovery_enabled"]:
         test("Compose", lambda: execute(*COMPOSE, "--profile", "discovery", "config", "--quiet"))
@@ -1589,14 +1810,82 @@ def generated_files(c):
     return {str(p): digest_file(p) for p in files}
 
 
+def metrics():
+    info = {
+        "utc": int(time.time()),
+        "transaction": TX.exists(),
+        "free_bytes": shutil.disk_usage("/var/lib").free,
+        "services": {
+            unit: active(unit)
+            for unit in [*NB, *installed_services(), PREFIX + "sync.timer", PREFIX + "health.timer"]
+        },
+        "certificates": {},
+    }
+    for path in [Path("/etc/netbox-tls/fullchain.pem"), *(ETC / "tls").glob("*/cert")]:
+        if path.is_file():
+            expiry = (
+                execute("openssl", "x509", "-noout", "-enddate", "-in", path)
+                .decode()
+                .strip()
+                .split("=", 1)[1]
+            )
+            info["certificates"][path.parent.name] = int(ssl.cert_time_to_seconds(expiry))
+    for k in ("versions", "sync-status", "last-action"):
+        if (DATA / (k + ".json")).is_file():
+            info[k] = json.loads(secure(DATA / (k + ".json")))
+    info["last_backup"] = max(
+        (int(f.stat().st_mtime) for f in BACKUPS.glob("2*/checksums.json")), default=None
+    )
+    return info
+
+
+def recent_backup():
+    for path in sorted(BACKUPS.glob("2*/checksums.json"), reverse=True):
+        if 0 <= time.time() - path.stat().st_mtime < 36 * 3600:
+            # Le premier passage et chaque changement de fichier recalculent
+            # les SHA-256. Ne pas relire plusieurs Gio toutes les cinq minutes.
+            folder = path.parent
+            require(not folder.is_symlink(), "Archive symbolique refusée")
+
+            def signature():
+                items = []
+                for name in ("checksums.json", "netbox.dump", "files.tgz", "state.json"):
+                    st = (folder / name).lstat()
+                    require(
+                        stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+                        "Fichier de sauvegarde non protégé",
+                    )
+                    items.append([st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+                return digest([folder.name, items])
+
+            stamp = DATA / "backup-verified.json"
+            meta = signature()
+            cached = json.loads(secure(stamp)) if stamp.is_file() else {}
+            if cached.get("meta") == meta and 0 <= time.time() - cached["time"] < 86400:
+                return True
+            if not verify_backup(folder)["enabled"]:
+                continue
+            require(meta == signature(), "Archive modifiée pendant le contrôle")
+            atomic(stamp, canonical({"time": int(time.time()), "meta": meta}))
+            return True
+    return False
+
+
 def dispatch(a):
     op = a.command
+    if op not in ("recover", "rollback", "status", "metrics", "discovery-stop", "sync-revoke"):
+        release_info.restore_locks(MATRIX["netbox"])
     if op == "init":
         require(not TX.exists(), "Reprise nécessaire avec recover")
         init()
         return
+    if op == "metrics":
+        print(canonical(metrics()))
+        return
     if op == "status":
         show_status()
+        if (DATA / "sync-status.json").exists():
+            log("Synchronisation " + secure(DATA / "sync-status.json"))
         return
     if op == "discovery-stop":
         discovery(None, op)
@@ -1617,6 +1906,13 @@ def dispatch(a):
         log("État avant restauration " + previous.name)
         restore(folder)
         return
+    if op == "versions":
+        print(json.dumps(release_info.pins(sys.modules[__name__]), indent=2))
+        return
+    if op == "sync-revoke":
+        (ETC / "sync.approved").unlink(missing_ok=True)
+        ctl("disable", "--now", PREFIX + "sync.timer")
+        return
     c = load_config()
     if op == "diagnose":
         diagnostic(c)
@@ -1626,15 +1922,30 @@ def dispatch(a):
         log("Modules demandés " + ", ".join(selected(c)))
         if op == "dry-run":
             log("Plan sans écriture métier pour NetBox " + version)
-            log(
-                "Sauvegarde à froid, environnement Python isolé, contrôles et migrations, statiques, validation, bascule"
-            )
+            changes = None
+            if (ETC / "installed.json").is_file():
+                m = sys.modules[__name__]
+                old = json.loads(secure(ETC / "installed.json"))
+                changes = components.plan(m, c, old, components.parts(m, c, version))
+            if changes is None:
+                log(
+                    "Sauvegarde à froid, environnement Python isolé, contrôles et migrations, statiques, validation, bascule"
+                )
+            elif changes:
+                log(
+                    "Mise à jour ciblée prévue sans substitution PostgreSQL : "
+                    + ", ".join(sorted(changes))
+                )
+            else:
+                log(
+                    "Aucune reconstruction prévue, contrôle des services, du gestionnaire et des minuteurs"
+                )
             if c["proxbox"]:
                 log(
                     "Proxbox HTTPS, jeton v2 en lecture, approbation par empreintes. Aucune synchronisation."
                 )
             if c["discovery_enabled"]:
-                log("Diode, relais HTTPS et Orb arrêté, réseau " + c["bridge_subnet"])
+                log("Diode, relais HTTPS, aucun démarrage Orb, réseau " + c["bridge_subnet"])
             for item in selected(c):
                 log("Version demandée " + "==".join(MATRIX["plugins"][item]))
         return
@@ -1644,14 +1955,18 @@ def dispatch(a):
         return
     if op in ("install", "configure"):
         rc = install(c)
+        timing.apply(sys.modules[__name__], c)
         log("Site " + c["netbox_host"] + " — " + ", ".join(selected(c)))
         if c["proxbox"]:
             log(
                 "Proxmox "
                 + c["pve_host"]
                 + " — "
+                + "mode "
+                + c["sync"]["mode"]
+                + ", "
                 + str(len(c["guests"]))
-                + " VMID sélectionnés. Aucune synchronisation lancée."
+                + " associations. Aucune synchronisation lancée."
             )
         if c["discovery_enabled"]:
             log(
@@ -1667,6 +1982,7 @@ def dispatch(a):
         backup_now(c)
         return
     if op == "maintenance":
+        same_install(c)
         maintenance(c)
         same_install(c)
         return
@@ -1676,12 +1992,12 @@ def dispatch(a):
         return
     same_install(c)
     if op in ("update", "upgrade"):
-        target = target_version(read_version(), getattr(a, "version", None))
         if op == "update":
-            check_updates(c)
+            check_updates(c, save=True)
             if (BASE / "pause-auto-update").exists():
                 log("Mises à jour automatiques suspendues")
                 return
+        target = target_version(read_version(), getattr(a, "version", None))
         health(c)
         if target == read_version():
             log("Aucune autre version admise par la matrice")
@@ -1690,7 +2006,11 @@ def dispatch(a):
     if op.startswith("discovery-"):
         discovery(c, op)
         return
-    require(op in ("sync", "sync-preview") and c["proxbox"], "Proxbox requis")
+    if op == "sync-authorize":
+        require(recent_backup(), "Aucune sauvegarde vérifiée récente, lancer backup")
+        timing.authorize(sys.modules[__name__], c, a.policy)
+        return
+    require(op in ("sync", "sync-preview", "sync-auto") and c["proxbox"], "Proxbox requis")
     approved = getattr(a, "digest", None)
     s = json.loads(secure(ETC / "secrets.json"))
     if approved:
@@ -1700,20 +2020,22 @@ def dispatch(a):
             saved["digest"] == approved and 0 <= time.time() - saved["time"] <= 900,
             "Empreinte absente ou périmée",
         )
-        ep.health(c, s)
-        backup_now(c)
-        wait_for(
-            "Proxbox après sauvegarde",
-            lambda: request(ep.API + "/health", ca=ep.TRUST).get("status") == "ready",
-        )
-    result = ep.inventory_action(c, s, approved)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if approved or op == "sync-auto":
+        require(not GATE.exists(), "Déploiement en cours")
+        space(c)
+        require(not (ETC / "pause-sync").exists(), "Synchronisation suspendue")
+        require(recent_backup(), "Aucune sauvegarde vérifiée récente, lancer backup")
+    result = ep.inventory_action(c, s, approved, op == "sync-auto")
+    if approved or op == "sync-auto":
+        log("Statistiques " + canonical(timing.record(result)))
+    if op != "sync-auto":
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     log(
         f"{len(result['changes'])} décisions, {len(result['conflicts'])} conflits, SHA-256 {result['digest']}"
     )
     if approved:
         (DATA / "preview.json").unlink(missing_ok=True)
-    if result["conflicts"]:
+    if result["conflicts"] or result["missing"]:
         return 4
 
 
@@ -1741,10 +2063,15 @@ def cli():
         "discovery-stop",
         "discovery-report",
         "sync-preview",
+        "sync-auto",
+        "metrics",
+        "versions",
+        "sync-revoke",
     ):
         sub.add_parser(name)
     sub.add_parser("upgrade").add_argument("version")
     sub.add_parser("sync").add_argument("digest")
+    sub.add_parser("sync-authorize").add_argument("policy")
     rb = sub.add_parser("rollback")
     rb.add_argument("archive")
     for sp in (rb, sub.add_parser("uninstall")):
@@ -1762,6 +2089,11 @@ def cli():
     owned = not TX.exists()
     try:
         rc = dispatch(a) or 0
+        if DATA.is_dir() and a.command in ("health", "sync", "sync-auto", "update", "maintenance"):
+            atomic(
+                DATA / "last-action.json",
+                canonical({"action": a.command, "time": int(time.time()), "code": rc}),
+            )
         log("Fin " + a.command + " code " + str(rc))
         return rc
     except Exception as exc:
@@ -1771,6 +2103,14 @@ def cli():
         if isinstance(exc, KeyError):
             msg += " champ manquant dans la configuration ou le contrat API"
         log("Échec " + a.command + " — " + msg)
+        if DATA.is_dir() and a.command in ("health", "sync", "sync-auto", "update", "maintenance"):
+            try:
+                atomic(
+                    DATA / "last-action.json",
+                    canonical({"action": a.command, "time": int(time.time()), "code": 1}),
+                )
+            except (Failure, OSError):
+                pass
         if (
             TX.exists()
             and (owned or a.command in ("install", "configure"))

@@ -4,14 +4,14 @@ set +x
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 077
 user=netbox-inventory@pve token=inventory role=NetBoxInventoryRead output=/root/netbox-inventory.secret
-agent=1 dry=0
-usage(){ echo 'prepare-proxmox [--user USER@pve] [--token NAME] [--role ROLE] [--output /path] [--no-guest-agent] [--dry-run]'; }
+agent=1 dry=0 sdn=0
+usage(){ echo 'prepare-proxmox [--user USER@pve] [--token NAME] [--role ROLE] [--output /path] [--no-guest-agent] [--sdn] [--dry-run]'; }
 log(){ logger -t netbox-inventory-pve -- "$*"; printf '%s %s\n' "$(date -Is)" "$*"; }
 die(){ logger -t netbox-inventory-pve -- "$*"; printf '%s %s\n' "$(date -Is)" "$*" >&2; exit 1; }
 while (($#)); do
     case $1 in
         --user) user=${2:?}; shift;; --token) token=${2:?}; shift;; --role) role=${2:?}; shift;; --output) output=${2:?}; shift;;
-        --no-guest-agent) agent=0;; --dry-run) dry=1;; -h|--help) usage; exit;; *) usage; exit 2;; esac; shift
+        --sdn) sdn=1;; --no-guest-agent) agent=0;; --dry-run) dry=1;; -h|--help) usage; exit;; *) usage; exit 2;; esac; shift
 done
 [[ $EUID = 0 && $user =~ ^[a-zA-Z0-9._-]+@pve$ && $token =~ ^[a-zA-Z0-9_-]+$ && $role =~ ^[A-Za-z][A-Za-z0-9]+$ && $output = /* ]] || die 'Paramètres ou droits incorrects.'
 [[ $(pveversion) = pve-manager/9.* ]] || die 'Proxmox VE 9 requis.'
@@ -19,6 +19,7 @@ for cmd in pveum jq flock; do command -v "$cmd" >/dev/null || die "$cmd absent";
 trap 'logger -t netbox-inventory-pve -- "Échec de préparation à la ligne $LINENO"' ERR
 log "Vérification de $user et du rôle $role (simulation=$dry)"
 priv='Sys.Audit VM.Audit'; if ((agent)); then priv+=' VM.GuestAgent.Audit'; fi
+if ((sdn)); then priv+=' SDN.Audit'; fi
 # Le secret est créé une seule fois, sous un répertoire privé contrôlé par root.
 parent=$(dirname "$output"); [[ ! -L $parent && $(stat -c %u "$parent") = 0 ]] || die 'Propriétaire du dossier incorrect.'
 (( (8#$(stat -c %a "$parent") & 0077) == 0 )) || die 'Répertoire de destination privé requis (0700).'

@@ -1,3 +1,4 @@
+import grp
 import ipaddress
 import json
 import os
@@ -6,6 +7,7 @@ import time
 import urllib.parse
 from contextlib import contextmanager
 
+import pve_tls
 from common import (
     BASE,
     CURRENT,
@@ -22,7 +24,7 @@ from common import (
     require,
     secure,
 )
-from guests import check_pve, collect
+from guests import check_pve, collect, pve_call, resource_ids
 
 API = "https://localhost:18800"
 TRUST = BASE / "integrations-trust.pem"
@@ -231,6 +233,7 @@ def configure(c, s, h):
 
 
 def provision(c, s):
+    atomic(ETC / "pending-approval", "1")
     with admin(c) as h:
         state = configure(c, s, h)
         # Chaque empreinte inclut la cible effective. L'opérateur reçoit un document sans secret.
@@ -243,12 +246,20 @@ def provision(c, s):
             },
         }
         doc["targets"]["proxmox"]["resolved_ipv4"] = address(c["pve_host"])
+        rule = pve_tls.policy(c)
+        if rule:
+            doc["targets"]["proxmox"]["ca_sha256"] = rule["sha256"]
+            rule["ipv4"] = doc["targets"]["proxmox"]["resolved_ipv4"]
         candidate = ETC / "targets.review.json"
         approved = ETC / "targets.approved.json"
         atomic(candidate, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         if not approved.exists() or json.loads(secure(approved)) != doc:
             print("APPROBATION REQUISE — comparer les cibles de", candidate, flush=True)
             return False
+        # Seule une approbation correspondant exactement à la politique autorise le SDK.
+        rule_file = DATA / "backend/legacy.json"
+        if rule or rule_file.exists():
+            atomic(rule_file, canonical(rule), 0o640, grp.getgrnam("proxbox-inventory").gr_gid)
         # Une rotation de la valeur seule ne change pas l'identité de la cible.
         marker = ETC / "pve-token.sha256"
         token = secure(c["pve_secret_file"])
@@ -345,6 +356,7 @@ def provision(c, s):
         "Enregistrement incomplet ou doublon côté backend",
     )
     atomic(marker, digest(token))
+    (ETC / "pending-approval").unlink(missing_ok=True)
     return True
 
 
@@ -352,7 +364,11 @@ def service(c, s):
     return bearer("nbt_" + (ETC / "service.key").read_text() + "." + s["service_token"])
 
 
-def health(c, s):
+class MissingRegistration(Failure):
+    """Liste authentifiée vide après attestation des destinations du plugin."""
+
+
+def health(c, s, inventory_source=None):
     approved = json.loads(secure(ETC / "targets.approved.json"))
     require(
         approved["targets"]["proxmox"]["resolved_ipv4"] == address(c["pve_host"]),
@@ -365,6 +381,18 @@ def health(c, s):
     require(
         secure(ETC / "pve-token.sha256") == digest(secure(c["pve_secret_file"])),
         "Jeton Proxmox modifié",
+    )
+    rule = pve_tls.policy(c)
+    require(
+        approved["targets"]["proxmox"].get("ca_sha256") == (rule["sha256"] if rule else None),
+        "Politique CA différente de l’approbation",
+    )
+    rule_file = DATA / "backend/legacy.json"
+    if rule:
+        rule["ipv4"] = approved["targets"]["proxmox"]["resolved_ipv4"]
+    require(
+        (json.loads(rule_file.read_text()) if rule_file.exists() else None) == rule,
+        "Politique SDK divergente",
     )
     h = service(c, s)
     require(
@@ -392,6 +420,8 @@ def health(c, s):
         "Endpoint FastAPI divergent",
     )
     back = backend(s, "/netbox/endpoint")
+    if back == []:
+        raise MissingRegistration("Destination NetBox absente du backend, exécuter configure")
     require(
         len(back) == 1
         and back[0]["token_version"] == "v2"
@@ -406,6 +436,8 @@ def health(c, s):
         "Échec de la sonde authentifiée du backend",
     )
     px = backend(s, "/proxmox/endpoints")
+    if px == []:
+        raise MissingRegistration("Destination PVE absente du backend, exécuter configure")
     require(
         len(px) == 1
         and (px[0].get("domain") or px[0]["ip_address"]) == c["pve_host"]
@@ -414,33 +446,117 @@ def health(c, s):
         and not px[0].get("allow_writes", True),
         "Endpoint PVE côté backend absent ou inscriptible",
     )
-    check_pve(c)
+    cluster = check_pve(c)
+    resources = pve_call(c, "/cluster/resources?type=vm")
     inventory = backend(s, "/proxmox/cluster/resources?type=vm")
     require(
         isinstance(inventory, list)
         and len(inventory) == 1
-        and bool(inventory[0].get(c["cluster_name"])),
-        "Inventaire PVE vide depuis FastAPI",
+        and set(inventory[0]) == {cluster["name"]}
+        and resource_ids(inventory[0][cluster["name"]]) == resource_ids(resources),
+        "Le backend et PVE ne présentent pas le même inventaire du cluster",
     )
-    return {"netbox": "authentifié", "proxbox": "sonde authentifiée", "pve": "lecture vérifiée"}
-
-
-def inventory_action(c, s, approved):
-    health(c, s)
-    before = collect(c)
-    p = {
-        "config": {k: c[k] for k in ("cluster_name", "netbox_cluster_id", "guests", "vrfs")},
-        "guests": before,
-        "approve": approved,
+    if inventory_source is not None:
+        inventory_source.update(rows=resources, cluster=cluster)
+    return {
+        "netbox": "authentifié",
+        "proxbox": "sonde authentifiée",
+        "pve": "lecture vérifiée",
+        "cluster": cluster,
+        "detected": len(resources),
     }
+
+
+def inventory_policy(c, cluster):
+    cid = worker("cluster", {"id": c["netbox_cluster_id"], "name": cluster["name"]})["id"]
+    cfg = {k: c[k] for k in ("guests", "vrfs", "nodes")}
+    cfg.update(cluster_name=cluster["name"], netbox_cluster_id=cid, mode=c["sync"]["mode"])
+    facts = {
+        "settings": c["sync"],
+        "cluster": cluster,
+        "bindings": cfg,
+        "sdn": c.get("sdn", False),
+        "targets": digest(json.loads(secure(ETC / "targets.approved.json"))),
+    }
+    return cfg, digest(facts)
+
+
+def inventory_action(c, s, approved, automatic=False):
+    source = {}
+    health(c, s, source)
+    cluster = source["cluster"]
+    cfg, policy = inventory_policy(c, cluster)
     path = DATA / "preview.json"
-    if approved:
-        saved = json.loads(path.read_text())
+    if automatic:
         require(
-            saved["digest"] == approved and 0 <= time.time() - saved["time"] <= 900,
+            c["sync"]["enabled"] and secure(ETC / "sync.approved") == policy,
+            "Politique non autorisée ou modifiée, nouvelle prévisualisation obligatoire",
+        )
+    elif approved:
+        saved = json.loads(secure(path))
+        require(
+            saved["digest"] == approved
+            and saved["policy"] == policy
+            and 0 <= time.time() - saved["time"] <= 900,
             "Prévisualisation absente, périmée ou divergente",
         )
-    result = worker("inventory", p)
-    if not approved:
-        atomic(path, canonical({"digest": result["digest"], "time": time.time()}))
+    rows = source["rows"]
+    guests, failures = collect(c, cluster, rows)
+    ledger = DATA / ("seen-" + digest([cluster["name"], cfg["netbox_cluster_id"]]) + ".json")
+    history = json.loads(secure(ledger)) if ledger.exists() else {}
+    seen = {str(row["vmid"]) for row in rows}
+    missing = sorted(set(history) - seen)
+    for i in missing:
+        history[i]["missing"] = True
+    accepted = []
+    for g in guests:
+        prev = history.get(g["id"])
+        if prev and (prev.get("missing") or prev["identity"] != g["identity"]):
+            failures.append(g["id"] + ": VMID réapparu ou réutilisé, action humaine requise")
+        else:
+            accepted.append(g)
+    if approved or automatic:
+        current = pve_call(c, "/cluster/resources?type=vm")
+
+        def signature(data):
+            return sorted(
+                (
+                    str(r["vmid"]),
+                    r["node"],
+                    r.get("uid"),
+                    r.get("name"),
+                    r.get("tags"),
+                    r.get("template"),
+                )
+                for r in data
+            )
+
+        require(
+            signature(current) == signature(rows),
+            "Inventaire modifié pendant la collecte, lot reporté",
+        )
+    result = worker(
+        "inventory",
+        {
+            "config": cfg,
+            "guests": accepted,
+            "failures": failures,
+            "approve": approved,
+            "automatic": automatic,
+            "missing": missing,
+            "previous": {k: x.get("pk") for k, x in history.items()},
+        },
+    )
+    if approved or automatic:
+        for g in accepted:
+            if g["id"] in result["inventoried"]:
+                history[g["id"]] = {
+                    "identity": g["identity"],
+                    "missing": False,
+                    "pk": result["links"][g["id"]],
+                }
+        atomic(ledger, canonical(history))
+    else:
+        atomic(path, canonical({"digest": result["digest"], "policy": policy, "time": time.time()}))
+    result.update(policy=policy, detected=len(rows), eligible=len(guests), members=cluster["nodes"])
     return result

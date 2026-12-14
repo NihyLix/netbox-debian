@@ -18,12 +18,16 @@ Environment=PROXBOX_EXECUTION_MODE=rpc_only
 Environment=PROXBOX_EXECUTION_GENERATION=inventory-1
 Environment=SSL_CERT_FILE=/var/lib/netbox-integrations/backend/ca.pem
 Environment=REQUESTS_CA_BUNDLE=/var/lib/netbox-integrations/backend/ca.pem
-ExecStart=/opt/netbox-integrations/api/bin/python -m uvicorn proxbox_api.main:app --no-proxy-headers --no-access-log --host 127.0.0.1 --port 18800 --ssl-keyfile /var/lib/netbox-integrations/backend/tls.key --ssl-certfile /var/lib/netbox-integrations/backend/tls.crt
+ExecStart=/opt/netbox-integrations/api/bin/python -EsB /opt/netbox-integrations/current/lib/backend.py proxbox_api.main:app --no-proxy-headers --no-access-log --host 127.0.0.1 --port 18800 --ssl-keyfile /var/lib/netbox-integrations/backend/tls.key --ssl-certfile /var/lib/netbox-integrations/backend/tls.crt
 Restart=on-failure
 RestartSec=8
 TimeoutStartSec=180
 UMask=0077
 NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+# Le journal fichier imposé en 0.0.34 reste en mémoire privée et bornée.
+TemporaryFileSystem=/var/log:rw,nosuid,nodev,noexec,size=16M,mode=1777
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectHome=yes
