@@ -1,0 +1,62 @@
+#!/bin/bash
+set -Eeuo pipefail
+set +x
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+umask 077
+unset NB_RELEASE PYTHONPATH PYTHONHOME DJANGO_SETTINGS_MODULE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES DOCKER_HOST DOCKER_CONTEXT
+src=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+base=/opt/netbox-integrations
+case ${1:---help} in
+    -h|--help|help) exec /usr/bin/python3 -EsB "$src/lib/manager.py" --help;;
+esac
+die() { printf '%s %s\n' "$(date -Is)" "$*" >&2; exit 1; }
+[[ $EUID = 0 ]] || die 'Droits root requis.'
+exec 9>/run/lock/netbox-deploy.lock
+flock -w 120 9 || die 'Une opération NetBox est déjà en cours.'
+# Déployer le code local une fois, y compris si le dépôt est sous /root.
+if [[ $src != "$base"/releases/* && $1 =~ ^(init|install|configure)$ && $# = 1 ]]; then
+    native=$src/../netbox-debian.sh
+    [[ -f $native && -f /usr/local/sbin/netbox-deploy && -L /opt/netbox-managed/current ]] || die 'Installation native et dépôt complet requis.'
+    cd "$src"
+    dirs=(lib config locks templates bin systemd)
+    [[ -z $(find "${dirs[@]}" -type l -print -quit) ]] || die 'Lien inattendu dans les sources.'
+    # Ne jamais copier une configuration de site ni les secrets voisins dans le code lisible.
+    files=(lib/*.py config/site.example.toml config/discovery.example.json locks/*.json locks/*-py313.txt
+        templates/bootstrap-clients.sh bin/netbox-integrations bin/prepare-proxmox
+        systemd/*.service systemd/*.timer systemd/*.conf)
+    for name in "${files[@]}"; do [[ -f $name ]] || die 'Dépôt incomplet.'; done
+    fingerprint=$(sha256sum -- "${files[@]}" | sha256sum | cut -d' ' -f1)
+    target=$base/releases/$fingerprint
+    install -d -o root -g root -m 0755 "$base" "$base/releases"
+    if [[ ! -d $target ]]; then
+        stage=$(mktemp -d "$base/releases/.stage.XXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        chmod 0755 "$stage"
+        for name in "${files[@]}"; do
+            mode=0644
+            if [[ $name = bin/* ]]; then mode=0755; fi
+            install -D -o root -g root -m "$mode" "$name" "$stage/$name"
+        done
+        mv -T "$stage" "$target"
+        trap - EXIT
+    fi
+    if [[ $(readlink -f "$base/current" || true) != "$target" ]]; then
+        ln -sfn "$target" "$base/.current"
+        mv -Tf "$base/.current" "$base/current"
+    fi
+    if ! cmp -s "$native" /usr/local/sbin/netbox-deploy; then
+        install -d -o root -g root -m 0700 "$base/launchers"
+        previous=$(sha256sum /usr/local/sbin/netbox-deploy | cut -d' ' -f1)
+        if [[ ! -e $base/launchers/$previous ]]; then
+            install -m 0700 /usr/local/sbin/netbox-deploy "$base/launchers/$previous"
+            logger -t netbox-integrations -- "Lanceur précédent conservé sous $base/launchers/$previous"
+        fi
+        install -m 0755 "$native" /usr/local/sbin/netbox-deploy.integrations
+        mv -Tf /usr/local/sbin/netbox-deploy.integrations /usr/local/sbin/netbox-deploy
+    fi
+    src=$target
+elif [[ $src != "$base"/releases/* && -f $base/current/lib/manager.py && ! $1 =~ ^(check|dry-run)$ ]]; then
+    src=$(readlink -f "$base/current")
+fi
+cd /
+exec /usr/bin/python3 -EsB "$src/lib/manager.py" "$@"

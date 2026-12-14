@@ -1,0 +1,13 @@
+{
+  "netbox": {
+    "4.7.6": {"commit":"4cfaa8f7b45fc2e8bf95309909880c70e80bef64","requirements":"8aee176c1cb97d0ccf8260525b450866fa750b3e4b83301c9b5fb0f9f74dec16"},
+    "4.7.7": {"commit":"7bc9aa6a9edf6f4f1ef0fa8fc226babfb3c5bb8e","requirements":"e305c2b0dac54d9fe5bcf5f9aad52c9717ae86ea244896e4df2fcdfd27e455e8"}
+  },
+  "plugins": {
+    "netbox_topology_views": ["netbox-topology-views","5.0.3"],
+    "netbox_proxbox": ["netbox-proxbox","0.0.34"],
+    "netbox_diode_plugin": ["netboxlabs-diode-netbox-plugin","1.19.2"]
+  },
+  "backend": {"proxbox-api":"0.0.34","netbox-sdk":"0.0.13","proxmox-sdk":"0.0.16.post3"},
+  "docker": {"docker-ce":"5:29.9.3-1~debian.13~trixie","docker-ce-cli":"5:29.9.3-1~debian.13~trixie","containerd.io":"2.4.2-4~debian.13~trixie","docker-compose-plugin":"5.8.1-1~debian.13~trixie"}
+}

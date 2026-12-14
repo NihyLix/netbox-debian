@@ -1,0 +1,8 @@
+[Unit]
+Description=Vérification périodique des extensions NetBox
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=3min
+[Install]
+WantedBy=timers.target

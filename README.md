@@ -2,6 +2,8 @@
 
 Installation native pour une VM dédiée. PostgreSQL, Redis, Gunicorn, le worker NetBox et Nginx sont gérés par systemd. À la première installation, le script interroge GitHub pour obtenir la dernière version stable. Il l’installe si elle appartient à NetBox 4.x. Si GitHub annonce une version majeure ultérieure comme dernière stable, l’installation s’arrête.
 
+**Extensions facultatives sur une VM existante** — suivre le [tutoriel Proxbox et Discovery](#8-ajouter-proxbox-et-netbox-discovery). La recette complète en VM reste à faire. La sélection des versions, les interruptions et la restauration changent dès leur activation.
+
 ## Sommaire
 
 - [1. Préparer la VM](#1-préparer-la-vm)
@@ -11,6 +13,7 @@ Installation native pour une VM dédiée. PostgreSQL, Redis, Gunicorn, le worker
 - [5. Comprendre le script](#5-comprendre-le-script)
 - [6. Diagnostiquer](#6-diagnostiquer)
 - [7. Durcissement et points de validation](#7-durcissement-et-points-de-validation)
+- [8. Ajouter Proxbox et NetBox Discovery](#8-ajouter-proxbox-et-netbox-discovery)
 
 ## 1. Préparer la VM
 
@@ -115,6 +118,8 @@ curl -fsS --resolve netbox.example.internal:443:192.0.2.20 \
 
 ## 3. Exploiter
 
+Les règles de cette section décrivent le déploiement natif. Avec les extensions activées, les commandes de mise à jour et les minuteurs suivent les [règles coordonnées](#810-exploiter-et-restaurer).
+
 ### Commandes disponibles
 
 Sur la VM, utiliser `sudo netbox-deploy` après installation. L’aide s’affiche aussi depuis le fichier téléchargé, avec `bash netbox-debian.sh --help`. Les formes `help`, `-h` et `--help` sont équivalentes et accessibles sans privilèges. Sans argument, le script affiche également l’aide.
@@ -172,6 +177,8 @@ Avant d’arrêter le service ou de migrer la base, `update` et `upgrade` recons
 Les sauvegardes sont stockées dans `/var/backups/netbox-managed`. Chaque jeu contient un export PostgreSQL, l’archive des fichiers et secrets NetBox, la version et les empreintes SHA-256. La sauvegarde quotidienne est à chaud. En cas d’écriture simultanée d’une pièce jointe, prendre la sauvegarde à froid de la mise à jour comme référence de cohérence. Redis contient les caches et files de tâches. Ces files ne sont pas incluses dans le dump logique. Le certificat HTTPS et sa clé sont gérés à part. Restreindre l’accès aux archives, les répliquer hors VM et tester périodiquement une restauration. Programmer aussi une sauvegarde de la VM et vérifier qu’il englobe les disques applicatifs.
 
 ## 4. Restaurer après un incident
+
+Pour une installation avec extensions, privilégier la [restauration coordonnée](extensions/docs/exploitation.md#restaurer-et-désinstaller). Une sauvegarde native seule ne contient ni le stockage Diode ni les secrets de Proxbox.
 
 Faire un exercice sur une VM de recette isolée. La procédure ci-dessous concerne une mise à jour interrompue avec un jeu pré-migration disponible sur la VM d’origine. Pour une perte complète de la VM, repartir d’une restauration isolée de la VM et vérifier la cohérence du code, de la base, des fichiers NetBox et du TLS avant remise en réseau.
 
@@ -340,6 +347,231 @@ sudo readlink -f /opt/netbox-managed/current
 Le script applique des mesures inspirées des recommandations ANSSI pour GNU/Linux. Il utilise un compte de service sans shell, des unités systemd confinées, des secrets générés localement, un filtrage HTTPS par réseau IPv4 source, un certificat validé par les postes admin, des journaux persistants et des mises à jour de sécurité. Les journaux d’accès Nginx omettent les paramètres de requête et les en-têtes. Ils restent soumis à la rotation Debian. La durée d’historique des journaux système dépend du volume, avec un plafond de 1 Gio. Une conformité à un référentiel ANSSI se démontre sur le SI déployé.
 
 Pour l’exploitation, superviser la disponibilité HTTPS depuis une sonde admin autorisée, l’échec des unités de maintenance, l’âge de la dernière archive correcte, l’espace libre et l’expiration du certificat HTTPS. Centraliser les journaux d’administration selon la politique SSI. Pour l’authentification, privilégier les comptes nominatifs, le MFA et des rôles NetBox limités. Conserver un compte d’administration de secours sous procédure.
+
+## 8. Ajouter Proxbox et NetBox Discovery
+
+Cette section concerne une VM Debian 13 **déjà installée par ce dépôt**, avec Topology Views 5.0.3. Les deux extensions sont indépendantes et facultatives. La commande native `install HOTE_NETBOX SOURCE_ADMIN…` conserve son comportement. Pour ajouter les extensions, récupérer le dépôt entier à la révision relue, avec le répertoire `extensions/`. Utiliser un emplacement de confiance accessible en lecture au compte `netbox`, par exemple `/opt/src/netbox-debian`, sans y déposer de secret.
+
+**État de validation** — version de recette. Les contrôles Django, PostgreSQL, RQ, API et TLS ont été exercés en laboratoire. La recette complète nécessite encore une copie de la VM, un démon Docker et un cluster PVE 9 de test. Lire le [rapport détaillé](extensions/docs/validation.md) avant toute bascule. Prévoir une fenêtre d’interruption et un instantané restaurable hors VM. Aucun import, aucune découverte et aucune approbation automatique au premier lancement.
+
+### 8.1. Rassembler les éléments
+
+| Pour | Éléments à fournir |
+| --- | --- |
+| Les deux extensions | Nom ou IP NetBox et ACL déjà inscrits par le script natif, conservés. Une chaîne de confiance PEM si les autorités internes manquent au système. Un accès root à la VM. |
+| Proxbox | FQDN de gestion PVE ou IPv4 couverte par un SAN, autorité PVE, nom du cluster, nombre de nœuds, ID du cluster existant dans NetBox, nom d’un opérateur NetBox habilité et jeton PVE séparé. |
+| Import | Correspondances explicites VMID vers ID NetBox, puis préfixes vers ID de VRF. Les deux listes commencent vides. |
+| Discovery | Un sous-réseau de pont libre, les cibles autorisées et, uniquement pour les modes utilisés, un compte SNMPv3 authPriv ou SSH de lecture et les clés d’hôtes vérifiées. |
+
+Sur la VM, contrôler d’abord l’installation. Une erreur sur la commande native doit être résolue avant l’ajout. Pour empêcher une mise à jour pendant la qualification, conserver le marqueur de pause si celui-ci existe déjà.
+
+```bash
+cd /opt/src/netbox-debian
+sudo /usr/local/sbin/netbox-deploy health
+sudo /usr/local/sbin/netbox-deploy backup
+sudo touch /etc/netbox-deploy/pause-auto-update
+sudo bash netbox-debian.sh extensions --help
+```
+
+Le suivi détaillé des [versions, comptes, flux et autorisations](extensions/docs/exploitation.md) fait partie de la procédure. En particulier, le cluster doit déjà exister. Lire son ID dans son URL NetBox ou dans une réponse de l’API de virtualisation.
+
+### 8.2. Préparer le seul jeton externe
+
+Ignorer cette étape pour Discovery seul. Copier `extensions/bin/prepare-proxmox` sur **un seul** nœud du cluster. Le script utilise `pveum`, `jq` et `flock` en root. Il modifie uniquement le contrôle d’accès initial. L’inventaire ultérieur ne fait que des lectures sur PVE.
+
+```bash
+sudo bash prepare-proxmox --dry-run
+sudo bash prepare-proxmox
+```
+
+| Option | Effet |
+| --- | --- |
+| `--user USER@pve` | Compte dédié. Valeur initiale `netbox-inventory@pve`. |
+| `--token NOM` | Identifiant court du jeton, initialement `inventory`. |
+| `--role NOM` | Nom du rôle à créer ou vérifier, initialement `NetBoxInventoryRead`. |
+| `--output CHEMIN` | Fichier privé recevant la valeur unique du jeton, par défaut `/root/netbox-inventory.secret`. Dossier absolu root en 0700. |
+| `--no-guest-agent` | Omet `VM.GuestAgent.Audit`. Limite la remontée des IP QEMU aux informations statiques disponibles. |
+| `--dry-run` | Lit la version, les comptes et les rôles. Aucune création de compte, ACL ou jeton. |
+| `-h`, `--help` | Affiche l’aide. |
+
+Un rôle homonyme divergent, un jeton sans séparation ou un secret local perdu provoquent un refus. Le script ne régénère aucun secret existant. Conserver le secret dans le coffre du site. Transmettre à la VM **la valeur seule**, sans le préfixe `PVEAPIToken=`, par le canal d’administration protégé. Ne la placer ni dans une commande, ni dans Git, ni dans un ticket. L’autre possibilité est de fournir un jeton déjà créé avec les mêmes droits. Aucun jeton NetBox à copier.
+
+### 8.3. Choisir la configuration
+
+**Par dialogue**, lancer depuis le dépôt complet.
+
+```bash
+sudo bash netbox-debian.sh extensions init
+sudoedit /etc/netbox-integrations/site.toml
+```
+
+Choisir `proxbox`, `discovery` ou `all`. La saisie du secret PVE est masquée. `init` conserve un fichier existant et s’arrête si celui-ci est déjà présent. Le dépôt fournit désormais la sous-commande `extensions` au lanceur natif. Continuer avec le chemin absolu `/usr/local/sbin/netbox-deploy`.
+
+**Sans interaction**, préparer les fichiers par gestion de configuration. L’exemple ci-dessous suppose que le secret a été transféré sous `/root/pve.secret` sur la VM. Omettre sa copie pour Discovery seul. Installer le modèle une seule fois et adapter les valeurs avant toute commande. Un gestionnaire de secrets peut écrire directement les fichiers aux emplacements finaux.
+
+```bash
+sudo install -d -m 0700 /etc/netbox-integrations
+sudo install -m 0600 extensions/config/site.example.toml /etc/netbox-integrations/site.toml
+sudo install -m 0600 /root/pve.secret /etc/netbox-integrations/pve.secret
+sudoedit /etc/netbox-integrations/site.toml
+sudo bash netbox-debian.sh extensions check
+sudo bash netbox-debian.sh extensions dry-run
+sudo bash netbox-debian.sh extensions install
+```
+
+Le lanceur s’installe depuis le dépôt lors de `init`, `install` ou `configure`. Pour distribuer ultérieurement une révision du gestionnaire, revoir les différences et lancer `sudo bash netbox-debian.sh extensions configure` depuis cette révision. Les versions sont rangées sous `/opt/netbox-integrations/releases/`. Les commandes de contrôle seules n’installent aucun fichier.
+
+### 8.4. Comprendre chaque variable de site.toml
+
+Conserver la structure complète du [modèle](extensions/config/site.example.toml), y compris les sections vides. Le format est TOML, sans exécution de code shell. Les tableaux contiennent des chaînes entre guillemets. Les fichiers de secrets doivent être réguliers, appartenir à root et être en 0600 ou 0400.
+
+| Variable | Rôle et valeur initiale |
+| --- | --- |
+| `proxbox`, `discovery_enabled` | Booléens indépendants. `true` pour les deux dans le modèle. Sélectionner au moins un module. Sans extension, ne lancer aucune sous-commande de cette section. |
+| `operator` | Compte NetBox existant autorisé pour les données sensibles Proxbox et la gestion des destinations. Remplacer `admin` par l’identité habilitée. Aucune élévation de droits. |
+| `pve_host` | Nom DNS en minuscules résolu en une IPv4 ou IPv4 unique. Sans schéma ni port. Une IP littérale nécessite un objet IPAM unique déjà présent. |
+| `pve_user`, `pve_token_name` | Identité PVE et nom court choisis à l’étape 8.2. |
+| `pve_secret_file` | Chemin absolu du fichier contenant la seule valeur PVE. Défaut `/etc/netbox-integrations/pve.secret`. |
+| `trust_file` | Chaîne des autorités approuvées au format PEM. Défaut `/etc/ssl/certs/ca-certificates.crt`. Ajouter la CA PVE par la procédure du site ou fournir un faisceau distinct incluant les CA nécessaires. |
+| `cluster_name`, `expected_nodes` | Nom exact retourné par PVE et nombre attendu de nœuds en ligne, initialement 3. Le quorum est contrôlé. |
+| `netbox_cluster_id` | Entier positif désignant le cluster de destination. `1` est une valeur d’exemple. |
+| `bridge_subnet` | Pont IPv4 privé dédié, de /24 à /28, initialement `172.30.96.0/27`. Vérifier également les réseaux distants et VPN. Choisir avant l’installation. |
+| `min_free_gib`, `min_ram_gib` | Seuils locaux de 12 Gio libres par volume vérifié et 6 Gio de mémoire détectée. Minimum de 2 CPU et occupation inférieure à 85 %. Dimensionner pour les copies et l’historique réel. |
+| `[guests]` | Une clé VMID entre guillemets par invité autorisé. Valeur positive pour un ID NetBox connu, `0` pour permettre une création après contrôle. |
+| `[vrfs]` | Une clé CIDR par préfixe. Plus long préfixe prioritaire. `0` pour la table globale, sinon ID de VRF existante. Un réseau absent est signalé et ignoré. |
+| `discovery.allowed` | Liste de préfixes IPv4 autorisés. Vide par défaut. |
+| `discovery.ip` | Cibles IPv4 ou CIDR pour l’observation ICMP. |
+| `discovery.snmp`, `discovery.ssh` | Listes d’IPv4 individuelles, sans masque. Limite cumulée de 4 096 adresses, y compris les recouvrements entre politiques. |
+| `discovery.ssh_driver` | Pilote NAPALM `ios` dans ce modèle. Les autres pilotes sont refusés tant que leurs options de confiance ne sont pas vérifiées. |
+| `discovery.known_hosts_file` | Fichier OpenSSH sous contrôle root, par défaut `/etc/netbox-integrations/known_hosts`. Vérifier les clés hors bande. |
+| `discovery.credentials_file` | Fichier JSON privé, par défaut `/etc/netbox-integrations/discovery.json`. `snmp_user`, `snmp_auth`, `snmp_priv` sont le nom SNMP et les deux phrases secrètes SHA256 et AES. `ssh_user` et `ssh_password` correspondent au compte de lecture SSH. Remplir uniquement les modes sélectionnés. |
+
+### 8.5. HTTPS
+
+L’interface d’administration conserve le mécanisme de la [section 1](#certificat-https). Si `/etc/netbox-tls` est vide lors de l’installation native, le script génère un certificat autosigné avec le SAN de l’hôte. Pour une chaîne reconnue, déposer `fullchain.pem` et `privkey.pem` aux droits indiqués dans cette section et relancer l’installation native avec **les mêmes sources admin**. Une modification du nom public exige ensuite `extensions configure` et une nouvelle revue du site.
+
+Pour les communications internes, la VM génère une autorité locale autosignée et des certificats distincts. La clé de cette autorité reste dans `/etc/netbox-integrations/tls/ca`. La confiance est limitée aux processus concernés. Pour utiliser sa propre PKI, créer les sous-dossiers souhaités dans `/etc/netbox-integrations/certificates/` et fournir dans chacun `fullchain.pem` et `privkey.pem`. Un dossier non vide incomplet est refusé. Ajouter la CA à `trust_file` avant `configure`. Les SAN requis sont détaillés dans la [matrice TLS](extensions/docs/exploitation.md#certificats). Ces noms internes nécessitent généralement une autorité privée.
+
+### 8.6. Installer et approuver
+
+Après une initialisation interactive, exécuter les commandes suivantes. En mode fichier, reprendre après le premier `install` de l’étape 8.3.
+
+```bash
+sudo /usr/local/sbin/netbox-deploy extensions check
+sudo /usr/local/sbin/netbox-deploy extensions dry-run
+sudo /usr/local/sbin/netbox-deploy extensions install
+```
+
+Si Proxbox est sélectionné, le premier passage doit normalement rendre **le code 3**, avec `targets.review.json`. L’identifiant public du jeton NetBox v2 vient d’être généré. Il entre dans l’empreinte. Une nouvelle VM ne peut donc pas réutiliser aveuglément le fichier d’une autre instance.
+
+```bash
+sudo cat /etc/netbox-integrations/targets.review.json
+```
+
+Vérifier indépendamment l’opérateur, le site, chaque nom ou IP, la résolution PVE, les ports, la validation TLS, le nom du jeton et l’identité NetBox. Comparer les empreintes avec la revue approuvée. Le document ne contient aucune valeur de jeton. **Après décision de l’administrateur**, déposer le JSON approuvé dans `/etc/netbox-integrations/targets.approved.json`. En automatisation, faire publier ce fichier par la chaîne d’approbation. Ne jamais enchaîner sa copie systématique à la génération.
+
+```bash
+sudo install -o root -g root -m 0600 /root/targets.approved.json /etc/netbox-integrations/targets.approved.json
+sudo /usr/local/sbin/netbox-deploy extensions configure
+sudo /usr/local/sbin/netbox-deploy extensions health
+```
+
+La VM émet et révoque un jeton v2 temporaire pour les actions autorisées. Le jeton permanent de service reste en lecture seule. La commande interroge les destinations enregistrées dans le backend et sa sonde NetBox. Une erreur d’approbation ou d’authentification bloque la synchronisation. Une approbation locale retirée interdit les nouvelles opérations du gestionnaire. Pour révoquer une autorisation déjà enregistrée, arrêter le service et révoquer le jeton concerné. Supprimer le JSON seul n’annule pas une autorisation côté plugin.
+
+### 8.7. Première synchronisation contrôlée
+
+Modifier les sections existantes du TOML. Exemple fictif avec un invité à créer, un objet existant et deux domaines d’adressage.
+
+```toml
+[guests]
+"100" = 0
+"101" = 352
+
+[vrfs]
+"192.0.2.0/24" = 0
+"198.51.100.0/24" = 17
+```
+
+```bash
+sudo /usr/local/sbin/netbox-deploy extensions sync-preview
+```
+
+Examiner `guests`, `warnings`, `changes` et `conflicts`. Corriger chaque ambiguïté à la source. Une opération `vminterface` comprend sa MAC. Un `skip` n’est jamais écrit. La liste `guests` reste une sélection explicite, même pour les VM existantes. Les modifications de `guests` et `vrfs` sont relues à chaque plan sans reconstruire les services.
+
+Après validation, remplacer `EMPREINTE_DU_PLAN` par la valeur de `digest`. La fenêtre est de 15 minutes, sauvegarde comprise.
+
+```bash
+sudo /usr/local/sbin/netbox-deploy extensions sync EMPREINTE_DU_PLAN
+sudo /usr/local/sbin/netbox-deploy extensions sync-preview
+```
+
+Le second plan doit être sans création si la source est inchangée. Le calcul relit PVE puis NetBox. Un changement du lot ou un conflit bloque la transaction. L’import crée par l’ORM local uniquement les VM ou LXC représentés comme VM NetBox, interfaces, MAC et IP manquants. Il n’appelle pas le « Full Update » général de Proxbox. L’empreinte ne prédit ni les règles de validation personnalisées, ni les effets des webhooks. Aucune adresse observée par ICMP n’est associée à une VM sur la seule foi d’une réponse réseau.
+
+### 8.8. Lancer Discovery à la demande
+
+Renseigner uniquement les cibles du périmètre autorisé. Adapter les tableaux existants sous `[discovery]`.
+
+```toml
+allowed = ["192.0.2.0/28"]
+ip = ["192.0.2.1/32"]
+snmp = []
+ssh = []
+```
+
+Si SNMP ou SSH est utilisé, partir du [modèle privé](extensions/config/discovery.example.json) et renseigner les identifiants en dehors du dépôt. Les permissions de lecture se définissent aussi sur les équipements. SSH exige des clés d’hôte déjà authentifiées.
+
+```bash
+sudo /usr/local/sbin/netbox-deploy extensions configure
+sudo /usr/local/sbin/netbox-deploy extensions discovery-start
+sudo /usr/local/sbin/netbox-deploy extensions discovery-report
+sudo /usr/local/sbin/netbox-deploy extensions discovery-stop
+```
+
+Orb est isolé dans un profil Compose sans redémarrage. Le démarrage contrôle le processus. La preuve fonctionnelle est une **nouvelle observation attendue** dans le rapport, corrélée à la cible et à l’heure. Les écarts Diode restent en attente. L’application automatique est désactivée et le relais interdit les routes d’application. Le rapport n’est pas une autorisation d’écrire. Les interfaces et relations disponibles dépendent des pilotes et des données publiées par l’équipement. Aucun câble n’est créé à partir d’une déduction.
+
+### 8.9. Référence des commandes
+
+Utiliser le préfixe `sudo /usr/local/sbin/netbox-deploy extensions`. `-h` ou `--help` affiche les commandes ou l’aide de la sous-commande. Les chemins et secrets se configurent par fichiers, sans option en ligne de commande.
+
+| Commande | Effet |
+| --- | --- |
+| `init` | Dialogue initial, saisie PVE masquée, création des fichiers privés. |
+| `check` | Vérifie le déploiement, les paquets, les services, le Host, PostgreSQL, Redis, les versions, les seuils, les routes, les certificats et les accès HTTPS de téléchargement. |
+| `dry-run` | Rejoue les lectures de `check` et présente les étapes et versions. Aucune installation ni migration. Le verrou et les journaux restent actifs. |
+| `install`, `configure` | Appliquent l’état demandé. Si identique, contrôlent les services et reprennent une approbation incomplète. Une reconstruction interrompt le service. |
+| `status` | État systemd, Orb, fichier d’approbation, transaction et cinq dernières archives. |
+| `health` | Contrôle de dérive, registre Django, worker RQ, HTTP, TLS et API actives. Exécuté aussi toutes les heures. |
+| `diagnose` | Détaille les contrôles indépendants et regroupe les échecs. |
+| `discovery-start`, `discovery-stop` | Démarrent ou arrêtent explicitement Orb. L’arrêt reste accessible si le fichier de site est invalide. |
+| `discovery-report` | Lit les écarts Diode paginés sans appliquer de changeset. |
+| `sync-preview`, `sync SHA256` | Préparent puis appliquent le lot Proxmox contrôlé. Sauvegarde à froid avant écriture. |
+| `backup` | Fige les services et crée un jeu complet vérifié. Affiche l’identifiant UTC. |
+| `maintenance` | Ajoute une sauvegarde à froid, la rétention et les contrôles fonctionnels à la maintenance native. |
+| `check-update` | Interroge PyPI et les tags GitHub. Indique la cible maximale admise. Aucun paquet installé. |
+| `update` | Applique uniquement une version autorisée de la même branche mineure, sauf marqueur de pause. |
+| `upgrade v4.7.7` | Cible explicite de la matrice. Une version hors matrice, inférieure ou d’une autre branche est refusée. |
+| `recover` | Reprend un gel interrompu ou restaure le dernier point transactionnel selon le marqueur. |
+| `rollback ID --confirm` | Vérifie le jeu, sauvegarde l’état courant puis restaure toute la base et les fichiers associés. Les changements postérieurs à l’archive disparaissent de la base active. |
+| `uninstall --confirm` | Retire les deux extensions gérées et leurs unités avec sauvegarde. Conserve NetBox, les autres plugins, les tables et les données de reprise. |
+
+Codes de retour usuels — `0` pour une opération réussie, `1` en cas d’erreur, `2` pour une syntaxe invalide, `3` pour une revue nécessaire, `4` pour un plan conflictuel. Les signaux et erreurs système peuvent produire d’autres codes.
+
+### 8.10. Exploiter et restaurer
+
+La maintenance existante de 01 h 45 enchaîne une sauvegarde **à froid** des extensions. Prévoir une interruption quotidienne. Arrêter Orb avant cette fenêtre. Le dimanche à 03 h 15, le service de mise à jour appelle le gestionnaire coordonné. Le lanceur redirige aussi `check-update`, `update` et `upgrade` lorsque les extensions sont installées. L’ensemble admis est versionné dans le dépôt. Une publication amont seule ne modifie aucun verrou. Conserver la pause tant que la recette du site n’est pas signée.
+
+```bash
+sudo journalctl -t netbox-integrations --since today
+sudo journalctl -u 'netbox-integrations-*' -u 'netbox-managed-*' --since today
+sudo /usr/local/sbin/netbox-deploy extensions status
+sudo /usr/local/sbin/netbox-deploy extensions diagnose
+```
+
+Avant une restauration, un retrait ou une reprise, suivre [la procédure détaillée](extensions/docs/exploitation.md#restaurer-et-désinstaller). Les copies locales contiennent des secrets. Prévoir la réplication protégée hors VM. Ne jamais publier un rendu Compose, une inspection Docker, une base SQLite ou un journal brut de service dans un ticket.
+
+- [Matrice, permissions, dépannage et restauration](extensions/docs/exploitation.md)
+- [Rapport de validation technique et recette restante](extensions/docs/validation.md)
+
 
 ## Références
 

@@ -18,10 +18,24 @@ usage() {
 sudo bash netbox-debian.sh install HOTE_NETBOX SOURCE_ADMIN [SOURCE_ADMIN ...]
 sudo netbox-deploy {backup|health|maintenance|check-update|update|admin}
 sudo netbox-deploy upgrade vX.Y.Z
+sudo bash netbox-debian.sh extensions init
+sudo netbox-deploy extensions --help
 HELP
 }
 task=${1:-help}
 case "$task" in help|-h|--help) usage; exit 0;; esac
+# Le module prend le même verrou que le déploiement natif. Aucun appel récursif.
+if [[ $task = extensions ]] || { [[ $task =~ ^(check-update|update|upgrade)$ ]] &&
+        [[ -e /etc/netbox-integrations/installed.json || -e /var/lib/netbox-integrations.transaction ]]; }; then
+    [[ $task != extensions ]] || shift
+    checkout=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+    module=/opt/netbox-integrations/current/bin/netbox-integrations
+    if [[ -f $checkout/extensions/bin/netbox-integrations ]]; then
+        module=$checkout/extensions/bin/netbox-integrations
+    fi
+    [[ -f $module ]] || die 'Exécuter depuis le dépôt complet avec le dossier extensions.'
+    exec /bin/bash "$module" "$@"
+fi
 [[ $EUID = 0 ]] || die 'Exécuter en root.'
 exec 9>/run/lock/netbox-deploy.lock
 flock -w 120 9 || die 'Une opération NetBox est déjà en cours.'

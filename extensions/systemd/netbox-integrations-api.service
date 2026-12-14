@@ -1,0 +1,42 @@
+[Unit]
+Description=Proxbox API local (inventaire)
+After=network-online.target netbox-integrations-gateway.service
+Wants=network-online.target
+ConditionPathExists=/etc/netbox-integrations/active-proxbox
+
+[Service]
+User=proxbox-inventory
+Group=proxbox-inventory
+WorkingDirectory=/var/lib/netbox-integrations/backend/state
+Environment=HOME=/var/lib/netbox-integrations/backend/state
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PROXBOX_BIND_HOST=127.0.0.1
+Environment=PROXBOX_ENSURE_NETBOX_OBJECTS=false
+Environment=PROXBOX_DATABASE_PATH=/var/lib/netbox-integrations/backend/state/inventory.db
+Environment=PROXBOX_ENCRYPTION_KEY_FILE=/var/lib/netbox-integrations/backend/encryption.key
+Environment=PROXBOX_EXECUTION_MODE=rpc_only
+Environment=PROXBOX_EXECUTION_GENERATION=inventory-1
+Environment=SSL_CERT_FILE=/var/lib/netbox-integrations/backend/ca.pem
+Environment=REQUESTS_CA_BUNDLE=/var/lib/netbox-integrations/backend/ca.pem
+ExecStart=/opt/netbox-integrations/api/bin/python -m uvicorn proxbox_api.main:app --no-proxy-headers --no-access-log --host 127.0.0.1 --port 18800 --ssl-keyfile /var/lib/netbox-integrations/backend/tls.key --ssl-certfile /var/lib/netbox-integrations/backend/tls.crt
+Restart=on-failure
+RestartSec=8
+TimeoutStartSec=180
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/netbox-integrations/backend/state
+
+[Install]
+WantedBy=multi-user.target

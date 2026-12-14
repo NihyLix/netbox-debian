@@ -1,0 +1,18 @@
+[Unit]
+Description=Diode Server et stockage local
+After=docker.service network-online.target netbox-integrations-gateway.service
+Requires=docker.service
+ConditionPathExists=/etc/netbox-integrations/active-discovery
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/var/lib/netbox-integrations/stack
+ExecStart=/usr/bin/docker compose -f compose.json up -d --pull never
+ExecStop=/usr/bin/docker compose -f compose.json --profile discovery stop -t 60
+TimeoutStartSec=5min
+TimeoutStopSec=5min
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

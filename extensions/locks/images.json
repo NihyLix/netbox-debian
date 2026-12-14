@@ -1,0 +1,11 @@
+{
+  "ingester": "netboxlabs/diode-ingester:2.4.2@sha256:d3c7abce68a3d84f4b7962a8b9a2c1a0cee5bb36e2861461b8d6f4dc8a497820",
+  "reconciler": "netboxlabs/diode-reconciler:2.4.2@sha256:5c49323fd4a98ea50ac4dfe67475f5cd0fc1f86b6ee7424a0c80afab06e287b3",
+  "auth": "netboxlabs/diode-auth:2.4.2@sha256:9cc70b5b810ef17550b355a50d8fcbf3948f058b3d1cb7147cc723398f690621",
+  "orb": "netboxlabs/orb-agent:2.18.0@sha256:6832b810f44559c9ef5ad3099dfd18cf72e604158ef71cc14ae0317e061c96e2",
+  "hydra": "oryd/hydra:v26.2.0@sha256:ff67c7fb5f95074fa53374d41151713554960504b340cd3f95b09e65deaea2a9",
+  "postgres": "library/postgres:16.13-alpine@sha256:4e6e670bb069649261c9c18031f0aded7bb249a5b6664ddec29c013a89310d50",
+  "nginx": "library/nginx:1.30.2-alpine@sha256:5f979dcfed4ce6461873f087e8c980d6e29b084b9e8776d9704a7e989b5f4898",
+  "redis": "redis/redis-stack-server:7.4.0-v8@sha256:798ab84d9f266936b034ab11c4d04a2b8e4b441884c5aa7d17ac951eefdf742a",
+  "bootstrap": "curlimages/curl:8.18.0@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17"
+}

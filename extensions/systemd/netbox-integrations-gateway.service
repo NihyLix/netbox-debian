@@ -1,0 +1,28 @@
+[Unit]
+Description=Accès HTTPS isolé aux API NetBox
+After=network-online.target docker.service netbox-managed-web.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/netbox-integrations/stack/gateway.conf
+
+[Service]
+Type=simple
+RuntimeDirectory=netbox-integrations-gateway
+ExecStartPre=/usr/sbin/nginx -t -c /var/lib/netbox-integrations/stack/gateway.conf
+ExecStart=/usr/sbin/nginx -c /var/lib/netbox-integrations/stack/gateway.conf -g "daemon off;"
+Restart=on-failure
+RestartSec=8
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL CAP_DAC_OVERRIDE
+ReadWritePaths=/run/netbox-integrations-gateway /var/lib/nginx /var/log/nginx
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,33 @@
+# Copier en /etc/netbox-integrations/site.toml (root:root 0600).
+# L'adresse de NetBox est lue dans /etc/netbox-deploy/site.env.
+pve_host = "pve.example.internal"
+pve_user = "netbox-inventory@pve"
+pve_token_name = "inventory"
+pve_secret_file = "/etc/netbox-integrations/pve.secret"
+operator = "admin"
+proxbox = true
+discovery_enabled = true
+trust_file = "/etc/ssl/certs/ca-certificates.crt"
+cluster_name = "pve-production"  # Nom réel renvoyé par /cluster/status
+netbox_cluster_id = 1             # Cluster NetBox existant, vérifié par ID
+expected_nodes = 3
+bridge_subnet = "172.30.96.0/27" # Réseau Docker dédié, sans chevauchement
+min_free_gib = 12
+min_ram_gib = 6
+# Adresses exactes / réseaux de gestion autorisés pour la découverte.
+[discovery]
+allowed = []
+ip = []
+snmp = []
+ssh = []
+ssh_driver = "ios"
+known_hosts_file = "/etc/netbox-integrations/known_hosts"
+credentials_file = "/etc/netbox-integrations/discovery.json"
+# Chaque clé est un VMID Proxmox. Une VM existante doit être identifiée par ID.
+# 0 autorise une création après recherche de collisions. Rien n'est importé par défaut.
+[guests]
+# "100" = 0
+# "101" = 352
+# Préfixe de découverte d'adresse -> ID de VRF NetBox, ou 0 pour la table globale.
+[vrfs]
+# "192.0.2.0/24" = 0

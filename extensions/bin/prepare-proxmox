@@ -1,0 +1,59 @@
+#!/bin/bash
+set -Eeuo pipefail
+set +x
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+user=netbox-inventory@pve token=inventory role=NetBoxInventoryRead output=/root/netbox-inventory.secret
+agent=1 dry=0
+usage(){ echo 'prepare-proxmox [--user USER@pve] [--token NAME] [--role ROLE] [--output /path] [--no-guest-agent] [--dry-run]'; }
+log(){ logger -t netbox-inventory-pve -- "$*"; printf '%s %s\n' "$(date -Is)" "$*"; }
+die(){ logger -t netbox-inventory-pve -- "$*"; printf '%s %s\n' "$(date -Is)" "$*" >&2; exit 1; }
+while (($#)); do
+    case $1 in
+        --user) user=${2:?}; shift;; --token) token=${2:?}; shift;; --role) role=${2:?}; shift;; --output) output=${2:?}; shift;;
+        --no-guest-agent) agent=0;; --dry-run) dry=1;; -h|--help) usage; exit;; *) usage; exit 2;; esac; shift
+done
+[[ $EUID = 0 && $user =~ ^[a-zA-Z0-9._-]+@pve$ && $token =~ ^[a-zA-Z0-9_-]+$ && $role =~ ^[A-Za-z][A-Za-z0-9]+$ && $output = /* ]] || die 'Paramètres ou droits incorrects.'
+[[ $(pveversion) = pve-manager/9.* ]] || die 'Proxmox VE 9 requis.'
+for cmd in pveum jq flock; do command -v "$cmd" >/dev/null || die "$cmd absent"; done
+trap 'logger -t netbox-inventory-pve -- "Échec de préparation à la ligne $LINENO"' ERR
+log "Vérification de $user et du rôle $role (simulation=$dry)"
+priv='Sys.Audit VM.Audit'; if ((agent)); then priv+=' VM.GuestAgent.Audit'; fi
+# Le secret est créé une seule fois, sous un répertoire privé contrôlé par root.
+parent=$(dirname "$output"); [[ ! -L $parent && $(stat -c %u "$parent") = 0 ]] || die 'Propriétaire du dossier incorrect.'
+(( (8#$(stat -c %a "$parent") & 0077) == 0 )) || die 'Répertoire de destination privé requis (0700).'
+if ((!dry)); then exec 9>/run/lock/netbox-inventory-pve.lock; flock -w 60 9; fi
+rolelist=$(pveum role list --output-format json); users=$(pveum user list --output-format json)
+if jq -e --arg r "$role" 'any(.[];.roleid==$r)' <<<"$rolelist" >/dev/null; then
+    actual=$(jq -r --arg r "$role" '.[]|select(.roleid==$r)|.privs' <<<"$rolelist" | tr ', ' '\n' | sort -u | xargs)
+    [[ $actual = "$(tr ' ' '\n' <<<"$priv" | sort | xargs)" ]] || die 'Rôle homonyme divergent. Intervention requise.'
+else ((dry)) || pveum role add "$role" --privs "$priv"; fi
+if ! jq -e --arg u "$user" 'any(.[];.userid==$u)' <<<"$users" >/dev/null; then
+    ((dry)) || pveum user add "$user" --comment 'NetBox inventory read only'
+fi
+if ((dry)); then printf '%s Contrôles de lecture effectués. Rôle prévu %s, privilèges %s.\n' "$(date -Is)" "$role" "$priv"; exit; fi
+id="$user!$token"; acl(){
+    local field=$1 who=$2 opt=$3 rows
+    rows=$(pveum acl list --output-format json)
+    if ! jq -e --arg t "$field" --arg w "$who" --arg r "$role" 'any(.[];.path=="/" and .type==$t and .ugid==$w and .roleid==$r and (.propagate==1 or .propagate==true))' <<<"$rows" >/dev/null; then
+        pveum acl modify / "$opt" "$who" --roles "$role" --propagate 1
+    fi
+}
+acl user "$user" --users
+rows=$(pveum user token list "$user" --output-format json)
+if ! jq -e --arg n "$token" 'any(.[];.tokenid==$n)' <<<"$rows" >/dev/null; then
+    [[ ! -e $output && ! -L $output && ! -e $output.pending && ! -L $output.pending ]] || die 'Fichier de secret existant sans jeton correspondant.'
+    (set -o noclobber; pveum user token add "$user" "$token" --privsep 1 --output-format json >"$output.pending")
+else
+    jq -e --arg n "$token" 'any(.[];.tokenid==$n and (.privsep==1 or .privsep==true))' <<<"$rows" >/dev/null || die 'Jeton existant sans séparation de privilèges.'
+fi
+if [[ -f $output.pending && ! -e $output ]]; then
+    tmp=$(mktemp "$parent/.netbox-token.XXXXXX"); trap 'rm -f -- "${tmp:-}"' EXIT
+    jq -er --arg id "$id" 'select(.["full-tokenid"]==$id)|.value|select(test("^[a-fA-F0-9-]{36}$"))' "$output.pending" >"$tmp" || die 'Secret irrécupérable. Choisir un nouveau nom de jeton.'
+    mv -T "$tmp" "$output"; rm -- "$output.pending"
+fi
+[[ -s $output && ! -L $output && $(stat -c '%u:%a' "$output") = 0:600 ]] || die 'Secret absent ou droits incorrects. Aucun jeton remplacé.'
+acl token "$id" --tokens
+pveum user token permissions "$user" "$token" --output-format json | jq -e --arg perms "$priv" '
+  ($perms|split(" ")) as $allow | (. ["/"] | keys | sort)==($allow|sort) and ([.[] | keys[]] - $allow | length)==0' >/dev/null || die 'Privilèges effectifs différents du rôle attendu.'
+log "Jeton séparé vérifié. Secret local $output"

@@ -1,0 +1,8 @@
+{
+  "commit": "0318ec1e49d4fbf1c9c6dab13f9e934ac920dc69",
+  "files": {
+    "docker-compose.yaml": "7bcef637d9008eee9c35b5a26176871e48b485858446f98d834eaee2ee33b75f",
+    "sample.env": "0b9c5e7563543825b62990da360d89889efeead0cce23304cd6d9bca4479e367",
+    "nginx/nginx.conf": "b533236b13ae5dba2c390925464ab2c6aff510caca65b82f625be53c8fe42600"
+  }
+}

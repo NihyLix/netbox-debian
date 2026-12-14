@@ -1,0 +1,8 @@
+[Unit]
+Description=Contrôles fonctionnels des extensions NetBox
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/netbox-deploy extensions health
+TimeoutStartSec=10min
+UMask=0077
